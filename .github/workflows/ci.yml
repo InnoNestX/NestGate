@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-14, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck -s sh bin/nestgate install.sh tests/test_cli.sh tests/stubs/* worker/manage-users.sh
+      - name: gate security tests
+        run: python -m unittest -v tests/test_gate.py
+      - name: cli end-to-end (stubbed lms/uvx/cloudflared)
+        run: sh tests/test_cli.sh
+      - name: worker syntax
+        run: for f in worker/src/*.js; do node --check "$f"; done && python -m py_compile worker/manage_users.py
