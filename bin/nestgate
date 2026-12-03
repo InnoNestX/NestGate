@@ -455,7 +455,7 @@ chk() { # $1 label, $2 how to fix, rest = test command
 }
 is_apple_silicon() { [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; }
 secrets_private() {
-  perm=$(stat -f '%Lp' "$SECRETS_FILE" 2>/dev/null || stat -c '%a' "$SECRETS_FILE" 2>/dev/null)
+  perm=$(stat -c '%a' "$SECRETS_FILE" 2>/dev/null || stat -f '%Lp' "$SECRETS_FILE" 2>/dev/null)   # GNU first: GNU "stat -f" means filesystem
   [ "$perm" = 600 ]
 }
 gate_secret_ok() { [ ${#GATE_SECRET} -ge 32 ]; }

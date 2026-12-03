@@ -40,7 +40,7 @@ echo "# local mode"
 NESTGATE_NONINTERACTIVE=1 NESTGATE_MODE=local "$LG" init >/dev/null
 set_ports
 check "config written" test -f "$NESTGATE_HOME/config.env"
-check "secrets are 600" sh -c "[ \"\$(stat -f %Lp '$NESTGATE_HOME/secrets.env' 2>/dev/null || stat -c %a '$NESTGATE_HOME/secrets.env')\" = 600 ]"
+check "secrets are 600" sh -c "[ \"\$(stat -c %a '$NESTGATE_HOME/secrets.env' 2>/dev/null || stat -f %Lp '$NESTGATE_HOME/secrets.env')\" = 600 ]"
 check "admin password generated" grep -q "^WEBUI_ADMIN_PASSWORD='[0-9a-f]\{24\}'" "$NESTGATE_HOME/secrets.env"
 check "up" "$LG" up
 check "status shows running" sh -c "'$LG' status | grep 'Open WebUI' | grep -q running"
@@ -54,7 +54,8 @@ check "no gate or tunnel in local mode" sh -c "! grep -q cloudflared '$STUB_LOG'
 n1=$(grep -c "lms server start" "$STUB_LOG")
 check "second up is a no-op" "$LG" up
 check "healthy LM Studio not restarted" test "$(grep -c 'lms server start' "$STUB_LOG")" = "$n1"
-check "doctor passes" "$LG" doctor
+# on non-Apple-Silicon CI runners the platform check is expected to fail; nothing else may
+check "doctor passes" sh -c "! '$LG' doctor | grep '^!' | grep -v 'Apple Silicon' | grep -q ."
 check "models shared with all users" grep -q "^BYPASS_MODEL_ACCESS_CONTROL=True" "$STUB_STATE/webui.env"
 check "forwarded IPs locked to loopback" grep -q "^FORWARDED_ALLOW_IPS=127.0.0.1" "$STUB_STATE/webui.env"
 check "local mode keeps admin-panel settings" grep -q "^ENABLE_PERSISTENT_CONFIG=True" "$STUB_STATE/webui.env"
