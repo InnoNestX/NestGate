@@ -7,11 +7,22 @@
 //    front of Open WebUI on the LM machine rejects anything without it, so the tunnel hostname
 //    cannot be used to bypass sign-in.
 
+import type { Env } from "./env.ts";
+
+export interface OwuIdentity {
+  email: string;
+  name: string;
+  role: "admin" | "user";
+}
+
+// error: the origin is unreachable or rejected the Worker (the caller shows the "offline" page)
+export type OwuProxyResult = { error: 502 | 503; resp?: undefined } | { error?: undefined; resp: Response };
+
 const DROP_PREFIXES = ["x-auth-", "x-gateway-", "x-forwarded-", "x-remote-", "x-user-", "remote-", "cf-"];
 const DROP_EXACT = new Set(["forwarded", "x-real-ip", "host", "cdn-loop", "true-client-ip"]);
 export const OWU_USER_COOKIE = "gw_u"; // which gateway user the Open WebUI browser state belongs to
 
-export function securityHeaders(h) {
+export function securityHeaders(h: Headers): Headers {
   h.set("strict-transport-security", "max-age=31536000");
   h.set("x-content-type-options", "nosniff");
   h.set("referrer-policy", "strict-origin-when-cross-origin");
@@ -20,7 +31,7 @@ export function securityHeaders(h) {
   return h;
 }
 
-export function readCookie(request, name) {
+export function readCookie(request: Request, name: string): string | null {
   const h = request.headers.get("cookie") || "";
   for (const part of h.split(";")) {
     const i = part.indexOf("=");
@@ -29,7 +40,7 @@ export function readCookie(request, name) {
   return null;
 }
 
-function stripCookies(cookieHeader, names) {
+function stripCookies(cookieHeader: string | null, names: string[]): string {
   return (cookieHeader || "")
     .split(";")
     .map((p) => p.trim())
@@ -37,13 +48,13 @@ function stripCookies(cookieHeader, names) {
     .join("; ");
 }
 
-export function owuIdentity(env, user) {
+export function owuIdentity(env: Env, user: string): OwuIdentity {
   const domain = env.OWU_EMAIL_DOMAIN || "nestgate.local";
   const admins = String(env.OWU_ADMINS || "").split(",").map((s) => s.trim()).filter(Boolean);
   return { email: `${user}@${domain}`, name: user, role: admins.includes(user) || admins.includes("*") ? "admin" : "user" };
 }
 
-export function isNavigation(request) {
+export function isNavigation(request: Request): boolean {
   if (request.method !== "GET") return false;
   if ((request.headers.get("upgrade") || "").toLowerCase() === "websocket") return false;
   const mode = request.headers.get("sec-fetch-mode");
@@ -51,7 +62,7 @@ export function isNavigation(request) {
   return (request.headers.get("accept") || "").includes("text/html");
 }
 
-export async function owuProxy(request, env, url, user, privateCookies) {
+export async function owuProxy(request: Request, env: Env, url: URL, user: string, privateCookies: string[]): Promise<OwuProxyResult> {
   if (!env.OWU_ORIGIN || !env.UPSTREAM_SECRET) return { error: 503 };
   const up = new URL(env.OWU_ORIGIN);
   const target = up.origin + url.pathname + url.search;
@@ -75,9 +86,9 @@ export async function owuProxy(request, env, url, user, privateCookies) {
   h.set("x-forwarded-host", url.host);
   const isWs = (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
   if (!isWs) h.set("accept-encoding", "identity"); // keep SSE chunks unbuffered between the Worker and the origin
-  const init = { method: request.method, headers: h, redirect: "manual" };
+  const init: RequestInit = { method: request.method, headers: h, redirect: "manual" };
   if (!["GET", "HEAD"].includes(request.method)) init.body = request.body;
-  let resp;
+  let resp: Response;
   try {
     resp = await fetch(target, init);
   } catch {
