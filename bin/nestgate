@@ -1,0 +1,619 @@
+#!/bin/sh
+# nestgate - run a private ChatGPT-style AI on your own Mac and (optionally) reach it from anywhere.
+#
+#   LM Studio (127.0.0.1:1234)  ->  Open WebUI (127.0.0.1:8080)  ->  [gate 8081]  ->  Cloudflare Tunnel
+#
+# Modes (set by `nestgate init`, stored in $NESTGATE_HOME/config.env):
+#   local   Open WebUI on this Mac only, with its own login. Nothing is exposed.
+#   tunnel  Open WebUI behind a Cloudflare Tunnel on your domain, with Open WebUI's own login.
+#   worker  A Cloudflare Worker does the login (password + TOTP); the tunnel reaches a small gate that
+#           only accepts requests carrying a shared secret, and Open WebUI trusts the Worker's identity headers.
+#
+# POSIX sh, no dependencies beyond macOS + Homebrew packages (lms, uv, cloudflared). See README.md.
+
+VERSION="0.1.0"
+
+# ---------------------------------------------------------------------------------------------- paths
+NESTGATE_HOME="${NESTGATE_HOME:-$HOME/.config/nestgate}"
+CONFIG_FILE="$NESTGATE_HOME/config.env"
+SECRETS_FILE="$NESTGATE_HOME/secrets.env"
+RUN_DIR="$NESTGATE_HOME/run"
+SELF_DIR=$(cd "$(dirname "$0")" && pwd -P)
+ROOT_DIR=$(cd "$SELF_DIR/.." && pwd -P)
+GATE_PY="$ROOT_DIR/lib/gate.py"
+LAUNCHD_LABEL="io.github.innonestx.nestgate"
+PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+
+# the user's PATH wins; the fallbacks matter under launchd, whose PATH is minimal
+PATH="${PATH:+$PATH:}$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.lmstudio/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+umask 077
+
+# ---------------------------------------------------------------------------------------------- defaults
+MODE=local
+PUBLIC_URL=""
+MODEL=""
+LMS_PORT=1234
+WEBUI_PORT=8080
+GATE_PORT=8081
+WEBUI_VERSION=0.13.5
+WEBUI_NAME=NestGate
+EMBED_MODEL=text-embedding-nomic-embed-text-v1.5
+MANAGE_LMS=1
+WEBUI_WAIT=300
+WEBUI_FIRST_WAIT=900
+TRUSTED_ADMINS=""
+WEBUI_DATA_DIR=""
+PERSISTENT_CONFIG=True
+SHARE_MODELS=True
+
+TUNNEL_TOKEN=""
+GATE_SECRET=""
+WEBUI_SECRET_KEY=""
+WEBUI_ADMIN_EMAIL=""
+WEBUI_ADMIN_PASSWORD=""
+
+# ---------------------------------------------------------------------------------------------- output
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_OK=$(printf '\033[32m'); C_BAD=$(printf '\033[31m'); C_DIM=$(printf '\033[2m'); C_B=$(printf '\033[1m'); C_0=$(printf '\033[0m')
+else
+  C_OK=""; C_BAD=""; C_DIM=""; C_B=""; C_0=""
+fi
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+say() { printf '%s\n' "$*"; [ -d "$RUN_DIR" ] && printf '%s %s\n' "$(ts)" "$*" >> "$RUN_DIR/nestgate.log"; return 0; }
+ok() { say "${C_OK}✓${C_0} $*"; }
+warn() { say "${C_BAD}!${C_0} $*"; }
+die() { printf '%s\n' "${C_BAD}error:${C_0} $*" >&2; exit 1; }
+dry() { [ "${DRY_RUN:-0}" = 1 ]; }
+
+# ---------------------------------------------------------------------------------------------- config
+load_config() {
+  # shellcheck disable=SC1090
+  [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+  # shellcheck disable=SC1090
+  [ -f "$SECRETS_FILE" ] && . "$SECRETS_FILE"
+  [ -n "$WEBUI_DATA_DIR" ] || WEBUI_DATA_DIR="$NESTGATE_HOME/open-webui"
+  case "$MODE" in local|tunnel|worker) ;; *) die "MODE must be local, tunnel or worker (got '$MODE' in $CONFIG_FILE)" ;; esac
+}
+require_init() { [ -f "$CONFIG_FILE" ] || die "not set up yet - run: nestgate init"; }
+
+ensure_dirs() {
+  mkdir -p "$NESTGATE_HOME" "$RUN_DIR" && chmod 700 "$NESTGATE_HOME" "$RUN_DIR"
+}
+
+# write KEY='value' safely (single quotes escaped)
+kv() { printf "%s='%s'\n" "$1" "$(printf '%s' "$2" | sed "s/'/'\\\\''/g")"; }
+
+rand() { # $1 = bytes; url-safe output
+  od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'
+}
+
+write_config() {
+  {
+    echo "# nestgate config (not secret). Edit, then: nestgate restart"
+    kv MODE "$MODE"
+    kv PUBLIC_URL "$PUBLIC_URL"
+    kv MODEL "$MODEL"
+    kv LMS_PORT "$LMS_PORT"
+    kv WEBUI_PORT "$WEBUI_PORT"
+    kv GATE_PORT "$GATE_PORT"
+    kv WEBUI_VERSION "$WEBUI_VERSION"
+    kv WEBUI_NAME "$WEBUI_NAME"
+    kv EMBED_MODEL "$EMBED_MODEL"
+    kv MANAGE_LMS "$MANAGE_LMS"
+    kv TRUSTED_ADMINS "$TRUSTED_ADMINS"
+    kv SHARE_MODELS "$SHARE_MODELS"             # True: every signed-in user can use every model
+    kv PERSISTENT_CONFIG "$PERSISTENT_CONFIG"   # True: admin-panel settings win over env (ignored in worker mode)
+  } > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+}
+write_secrets() {
+  {
+    echo "# nestgate secrets - chmod 600, never commit or paste anywhere"
+    kv TUNNEL_TOKEN "$TUNNEL_TOKEN"
+    kv GATE_SECRET "$GATE_SECRET"
+    kv WEBUI_SECRET_KEY "$WEBUI_SECRET_KEY"
+    kv WEBUI_ADMIN_EMAIL "$WEBUI_ADMIN_EMAIL"
+    kv WEBUI_ADMIN_PASSWORD "$WEBUI_ADMIN_PASSWORD"
+  } > "$SECRETS_FILE.tmp" && chmod 600 "$SECRETS_FILE.tmp" && mv "$SECRETS_FILE.tmp" "$SECRETS_FILE"
+}
+
+# ---------------------------------------------------------------------------------------------- hardware / models
+ram_gb() {
+  b=$(sysctl -n hw.memsize 2>/dev/null) || b=0
+  echo $(( b / 1073741824 ))
+}
+# Default picks: MLX 4-bit builds that fit in the GPU share of unified memory (~65-75% by default on macOS).
+recommend_model() { # $1 = RAM in GB -> "repo|size|note"
+  r=${1:-0}
+  if   [ "$r" -ge 128 ]; then echo "mlx-community/Qwen3.5-122B-A10B-4bit|69.6 GB|MoE, 10B active"
+  elif [ "$r" -ge 48 ];  then echo "mlx-community/Qwen3.5-35B-A3B-4bit|20.4 GB|MoE, 3B active: fast"
+  elif [ "$r" -ge 32 ];  then echo "mlx-community/Qwen3.5-27B-4bit|16.0 GB|dense: strongest that fits"
+  elif [ "$r" -ge 16 ];  then echo "lmstudio-community/Qwen3.5-9B-MLX-4bit|6.0 GB|best under 10B"
+  elif [ "$r" -ge 8 ];   then echo "lmstudio-community/Qwen3.5-4B-MLX-4bit|3.0 GB|small and quick"
+  else                        echo "lmstudio-community/Qwen3.5-2B-MLX-4bit|1.7 GB|tiny"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------- deps
+have() { if [ "$1" = lms_cli ]; then find_lms; [ -n "$LMS" ]; else command -v "$1" >/dev/null 2>&1; fi; }
+LMS=""
+find_lms() {
+  if have lms; then LMS=$(command -v lms); elif [ -x "$HOME/.lmstudio/bin/lms" ]; then LMS="$HOME/.lmstudio/bin/lms"; fi
+}
+need() { # $1 = command, $2 = install hint
+  have "$1" || die "'$1' not found. Install it: $2"
+}
+deps_for() { # $1 = component
+  need curl "xcode-select --install"
+  case "$1" in
+    lms) find_lms; [ -n "$LMS" ] || die "LM Studio CLI not found. Install: brew install --cask lm-studio, open the app once, then run: ~/.lmstudio/bin/lms bootstrap" ;;
+    webui) need uvx "brew install uv" ;;
+    gate) need python3 "xcode-select --install" ;;
+    tunnel) need cloudflared "brew install cloudflared" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------- process helpers
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+pid_of() { [ -f "$RUN_DIR/$1.pid" ] && cat "$RUN_DIR/$1.pid" 2>/dev/null; }
+stop_pid() { # $1 = name
+  p=$(pid_of "$1")
+  if alive "$p"; then
+    say "stopping $1 (pid $p)"
+    dry && return 0
+    kill "$p" 2>/dev/null
+    i=0; while alive "$p" && [ "$i" -lt 15 ]; do sleep 1; i=$((i + 1)); done
+    alive "$p" && kill -9 "$p" 2>/dev/null
+  fi
+  dry || rm -f "$RUN_DIR/$1.pid"
+}
+port_open() { curl -s -m 2 -o /dev/null "http://127.0.0.1:$1/" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------------------------- health
+lms_ok()    { curl -s -m 5 -f "http://127.0.0.1:$LMS_PORT/v1/models" >/dev/null 2>&1; }
+webui_ok()  { curl -s -m 5 "http://127.0.0.1:$WEBUI_PORT/health" 2>/dev/null | grep -q '"status": *true'; }
+gate_deny() { [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GATE_PORT/health" 2>/dev/null)" = 403 ]; }
+gate_ok()   { # without the secret -> 403; with it -> Open WebUI health (secret goes via stdin, not argv)
+  gate_deny || return 1
+  printf 'header = "X-Gateway-Secret: %s"\n' "$GATE_SECRET" | curl -s -m 5 -K - "http://127.0.0.1:$GATE_PORT/health" 2>/dev/null | grep -q '"status": *true'
+}
+tunnel_ok() { alive "$(pid_of tunnel)" && grep -q 'Registered tunnel connection' "$RUN_DIR/tunnel.log" 2>/dev/null; }
+
+wants() { # which components this mode runs
+  case "$1" in
+    lms) [ "$MANAGE_LMS" = 1 ] ;;
+    webui) true ;;
+    gate) [ "$MODE" = worker ] ;;
+    tunnel) [ "$MODE" != local ] ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------- lms
+start_lms() {
+  deps_for lms
+  if lms_ok; then ok "LM Studio server already running on :$LMS_PORT"; return 0; fi
+  say "starting LM Studio server on :$LMS_PORT"
+  dry && return 0
+  "$LMS" server start --port "$LMS_PORT" >> "$RUN_DIR/lms.log" 2>&1
+  i=0; while [ "$i" -lt 30 ]; do lms_ok && { ok "LM Studio server ready"; return 0; }; sleep 1; i=$((i + 1)); done
+  warn "LM Studio server did not come up - is the LM Studio app installed and opened at least once? (log: $RUN_DIR/lms.log)"
+  return 1
+}
+stop_lms() { find_lms; [ -n "$LMS" ] || return 0; say "stopping LM Studio server"; dry || "$LMS" server stop >> "$RUN_DIR/lms.log" 2>&1; }
+
+# ---------------------------------------------------------------------------------------------- open webui
+run_webui() {
+  (
+    export DATA_DIR="$WEBUI_DATA_DIR" WEBUI_SECRET_KEY WEBUI_NAME
+    export OPENAI_API_BASE_URL="http://127.0.0.1:$LMS_PORT/v1" OPENAI_API_KEY="lm-studio" ENABLE_OPENAI_API=True ENABLE_OLLAMA_API=False
+    # no downloads at startup: document search uses LM Studio's bundled embedding model, HF hub is offline
+    export RAG_EMBEDDING_ENGINE=openai RAG_OPENAI_API_BASE_URL="http://127.0.0.1:$LMS_PORT/v1" RAG_OPENAI_API_KEY="lm-studio" RAG_EMBEDDING_MODEL="$EMBED_MODEL"
+    export OFFLINE_MODE=True ENABLE_VERSION_UPDATE_CHECK=False
+    export SCARF_NO_ANALYTICS=true DO_NOT_TRACK=true ANONYMIZED_TELEMETRY=false
+    export ENABLE_SIGNUP=False ENABLE_COMMUNITY_SHARING=False ENABLE_ADMIN_CHAT_ACCESS=False
+    export FORWARDED_ALLOW_IPS=127.0.0.1
+    # Open WebUI hides models from non-admin users unless each one is shared; for a personal server share them all
+    [ "$SHARE_MODELS" = True ] && export BYPASS_MODEL_ACCESS_CONTROL=True
+    # worker mode: security settings must come from here, not from values saved in the admin panel
+    if [ "$MODE" = worker ]; then export ENABLE_PERSISTENT_CONFIG=False; else export ENABLE_PERSISTENT_CONFIG="$PERSISTENT_CONFIG"; fi
+    [ -n "$PUBLIC_URL" ] && export WEBUI_URL="$PUBLIC_URL" CORS_ALLOW_ORIGIN="$PUBLIC_URL" WEBUI_SESSION_COOKIE_SECURE=true WEBUI_AUTH_COOKIE_SECURE=true
+    if [ "$MODE" = worker ]; then
+      # identity comes from the Worker (through the gate); Open WebUI's own login form is off
+      export WEBUI_AUTH_TRUSTED_EMAIL_HEADER=X-Auth-Email WEBUI_AUTH_TRUSTED_NAME_HEADER=X-Auth-Name WEBUI_AUTH_TRUSTED_ROLE_HEADER=X-Auth-Role
+      export ENABLE_LOGIN_FORM=False ENABLE_API_KEYS=False DEFAULT_USER_ROLE=user
+      [ -n "$PUBLIC_URL" ] && export WEBUI_AUTH_SIGNOUT_REDIRECT_URL="$PUBLIC_URL/logout"
+    else
+      # first start only (empty database): create this admin, which also keeps sign-up closed
+      if [ ! -f "$WEBUI_DATA_DIR/webui.db" ]; then export WEBUI_ADMIN_EMAIL WEBUI_ADMIN_PASSWORD WEBUI_ADMIN_NAME=Admin; fi
+    fi
+    exec "$UVX" --python 3.11 "open-webui@$WEBUI_VERSION" serve --host 127.0.0.1 --port "$WEBUI_PORT"
+  ) >> "$RUN_DIR/webui.log" 2>&1 < /dev/null &
+  echo $! > "$RUN_DIR/webui.pid"
+}
+start_webui() {
+  deps_for webui; UVX=$(command -v uvx)
+  if webui_ok; then ok "Open WebUI already running on :$WEBUI_PORT"; return 0; fi
+  if port_open "$WEBUI_PORT" && ! alive "$(pid_of webui)"; then warn "port $WEBUI_PORT is used by another program; set WEBUI_PORT in $CONFIG_FILE"; return 1; fi
+  stop_pid webui
+  wait_s=$WEBUI_WAIT
+  [ -f "$WEBUI_DATA_DIR/webui.db" ] || { wait_s=$WEBUI_FIRST_WAIT; say "first start: downloading Open WebUI $WEBUI_VERSION (a few minutes, once)"; }
+  say "starting Open WebUI $WEBUI_VERSION on 127.0.0.1:$WEBUI_PORT"
+  dry && return 0
+  mkdir -p "$WEBUI_DATA_DIR"
+  run_webui
+  i=0
+  while [ "$i" -lt "$wait_s" ]; do
+    webui_ok && { ok "Open WebUI ready (${i}s)"; return 0; }
+    alive "$(pid_of webui)" || { warn "Open WebUI exited - see: nestgate logs webui"; return 1; }
+    sleep 2; i=$((i + 2))
+  done
+  warn "Open WebUI not healthy after ${wait_s}s - see: nestgate logs webui"
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------- gate
+start_gate() {
+  deps_for gate
+  if gate_ok; then ok "gate already running on :$GATE_PORT"; return 0; fi
+  [ ${#GATE_SECRET} -ge 32 ] || { warn "GATE_SECRET missing in $SECRETS_FILE (run: nestgate init)"; return 1; }
+  stop_pid gate
+  if port_open "$GATE_PORT"; then warn "port $GATE_PORT is used by another program; set GATE_PORT in $CONFIG_FILE"; return 1; fi
+  say "starting gate 127.0.0.1:$GATE_PORT -> 127.0.0.1:$WEBUI_PORT"
+  dry && return 0
+  ( export GATE_SECRET GATE_PORT WEBUI_PORT; exec python3 "$GATE_PY" ) >> "$RUN_DIR/gate.log" 2>&1 < /dev/null &
+  echo $! > "$RUN_DIR/gate.pid"
+  i=0; while [ "$i" -lt 15 ]; do gate_ok && { ok "gate ready (no secret -> 403, with secret -> Open WebUI)"; return 0; }; sleep 1; i=$((i + 1)); done
+  warn "gate did not come up - see: nestgate logs gate"
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------- tunnel
+other_tunnels() { # cloudflared connectors not started by us (they would split traffic)
+  mine=$(pid_of tunnel)
+  for p in $(pgrep -f 'cloudflared.* tunnel .*run' 2>/dev/null); do [ "$p" = "$mine" ] || printf '%s ' "$p"; done
+}
+start_tunnel() {
+  deps_for tunnel
+  if tunnel_ok; then ok "tunnel already connected"; return 0; fi
+  [ -n "$TUNNEL_TOKEN" ] || { warn "TUNNEL_TOKEN missing in $SECRETS_FILE (run: nestgate init)"; return 1; }
+  stop_pid tunnel
+  o=$(other_tunnels); [ -n "$o" ] && warn "other cloudflared tunnels are running (pids: $o). If they serve the same tunnel, stop them or requests will randomly fail."
+  say "starting Cloudflare Tunnel"
+  dry && return 0
+  : > "$RUN_DIR/tunnel.log"
+  # token via environment, never in argv
+  TUNNEL_TOKEN="$TUNNEL_TOKEN" cloudflared tunnel --no-autoupdate run >> "$RUN_DIR/tunnel.log" 2>&1 < /dev/null &
+  echo $! > "$RUN_DIR/tunnel.pid"
+  i=0; while [ "$i" -lt 45 ]; do tunnel_ok && { ok "tunnel connected"; return 0; }; alive "$(pid_of tunnel)" || break; sleep 1; i=$((i + 1)); done
+  warn "tunnel did not connect - see: nestgate logs tunnel"
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------- commands
+COMPONENTS="lms webui gate tunnel"
+pick() { # $1 = optional component; prints the components to act on
+  if [ -n "$1" ]; then
+    case " $COMPONENTS " in *" $1 "*) echo "$1" ;; *) die "unknown component '$1' (use: $COMPONENTS)" ;; esac
+  else
+    for c in $COMPONENTS; do wants "$c" && printf '%s ' "$c"; done
+  fi
+}
+
+cmd_up() {
+  require_init; ensure_dirs; lock
+  fail=0
+  for c in $(pick "$1"); do "start_$c" || fail=1; done
+  [ "$fail" = 0 ] && { show_urls; return 0; }
+  warn "some parts did not start. Run: nestgate doctor"
+  return 1
+}
+cmd_down() {
+  require_init; ensure_dirs
+  if [ -n "$1" ]; then set -- "$1"; else set -- tunnel gate webui; fi
+  for c in "$@"; do
+    case "$c" in lms) stop_lms ;; webui|gate|tunnel) stop_pid "$c" ;; *) die "unknown component '$c'" ;; esac
+  done
+  ok "stopped: $*"
+}
+cmd_restart() {
+  require_init; ensure_dirs
+  for c in $(pick "$1"); do
+    case "$c" in lms) [ -n "$1" ] && stop_lms ;; *) stop_pid "$c" ;; esac   # lms is only bounced when asked for by name
+  done
+  cmd_up "$1"
+}
+
+row() { printf '  %-12s %-28s %s\n' "$1" "$2" "$3"; }
+state() { if "$1"; then echo "${C_OK}running${C_0}"; else echo "${C_BAD}down${C_0}"; fi; }
+cmd_status() {
+  require_init
+  printf '%snestgate %s%s  mode=%s%s\n' "$C_B" "$VERSION" "$C_0" "$MODE" "${PUBLIC_URL:+  url=$PUBLIC_URL}"
+  row "LM Studio" "127.0.0.1:$LMS_PORT" "$(state lms_ok)"
+  row "Open WebUI" "127.0.0.1:$WEBUI_PORT" "$(state webui_ok)"
+  wants gate && row "gate" "127.0.0.1:$GATE_PORT" "$(state gate_ok)"
+  wants tunnel && row "tunnel" "cloudflared" "$(state tunnel_ok)"
+  if [ -f "$PLIST" ]; then row "autostart" "launchd" "on"; else row "autostart" "" "${C_DIM}off${C_0}"; fi
+}
+
+show_urls() {
+  case "$MODE" in
+    local) say "open: ${C_B}http://localhost:$WEBUI_PORT${C_0}   (admin login: nestgate admin)" ;;
+    tunnel) say "open: ${C_B}${PUBLIC_URL:-https://<your hostname>}${C_0}   (admin login: nestgate admin)" ;;
+    worker) say "open: ${C_B}${PUBLIC_URL:-https://chat.<your domain>}${C_0}   (sign in through your Worker)" ;;
+  esac
+}
+
+cmd_logs() {
+  require_init
+  c=${1:-nestgate}
+  case "$c" in nestgate|lms|webui|gate|tunnel) ;; *) die "unknown log '$c'" ;; esac
+  f="$RUN_DIR/$c.log"
+  [ -f "$f" ] || die "no log yet: $f"
+  if [ "${2:-}" = "-f" ]; then tail -n 50 -f "$f"; else tail -n 80 "$f"; fi
+}
+
+cmd_admin() {
+  require_init
+  [ "$MODE" = worker ] && { say "worker mode: users are managed by the Worker (worker/manage-users.sh)"; return 0; }
+  say "Open WebUI admin (created on first start):"
+  say "  email:    $WEBUI_ADMIN_EMAIL"
+  say "  password: stored in $SECRETS_FILE (WEBUI_ADMIN_PASSWORD)"
+  say "Change it in Open WebUI: avatar -> Settings -> Account. The file is not updated when you do."
+}
+
+cmd_share() { # temporary public URL without a domain (trycloudflare.com), Open WebUI login still required
+  require_init; ensure_dirs
+  [ "$MODE" = worker ] && die "refusing to share in worker mode: Open WebUI trusts identity headers there, a direct URL would bypass sign-in"
+  deps_for tunnel
+  webui_ok || die "Open WebUI is not running - run: nestgate up"
+  say "temporary public URL (Ctrl-C to stop). Anyone with the link sees the login page; sign-up stays closed."
+  exec cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$WEBUI_PORT"
+}
+
+public_url() { case "$MODE" in local) echo "http://localhost:$WEBUI_PORT" ;; *) echo "${PUBLIC_URL:-}" ;; esac; }
+cmd_url() {
+  require_init; u=$(public_url); [ -n "$u" ] || die "no public URL set (nestgate init)"
+  echo "$u"
+  if [ "${1:-}" = qr ]; then need uvx "brew install uv"; uvx --from qrcode qr "$u"; fi
+}
+cmd_uninstall() {
+  [ -f "$CONFIG_FILE" ] && load_config
+  say "this stops nestgate, removes autostart and deletes $NESTGATE_HOME"
+  say "(chats and accounts in $WEBUI_DATA_DIR, secrets and logs). Models and LM Studio stay."
+  ask "type 'delete' to continue" ""
+  [ "$REPLY" = delete ] || die "cancelled"
+  [ -f "$PLIST" ] && { launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1; rm -f "$PLIST"; }
+  for c in tunnel gate webui; do stop_pid "$c"; done
+  rm -rf "$NESTGATE_HOME"
+  ok "removed. Delete the Cloudflare tunnel in the dashboard if you no longer need it."
+}
+
+cmd_model() {
+  sub=${1:-recommend}
+  case "$sub" in
+    recommend)
+      r=$(ram_gb); rec=$(recommend_model "$r")
+      say "this Mac: ${r} GB unified memory"
+      say "recommended: ${C_B}$(echo "$rec" | cut -d'|' -f1)${C_0}  ($(echo "$rec" | cut -d'|' -f2), $(echo "$rec" | cut -d'|' -f3))"
+      say "download:    nestgate model pull" ;;
+    pull)
+      repo=${2:-}
+      [ -n "$repo" ] || { [ -f "$CONFIG_FILE" ] && load_config; repo=$MODEL; }
+      [ -n "$repo" ] || repo=$(recommend_model "$(ram_gb)" | cut -d'|' -f1)
+      case "$repo" in */*) ;; *) die "give a Hugging Face repo like owner/name" ;; esac
+      need uvx "brew install uv"
+      dest="$HOME/.lmstudio/models/$repo"
+      say "downloading $repo -> $dest (resumable; re-run if interrupted)"
+      dry && return 0
+      # direct from Hugging Face (LM Studio's proxy is often rate limited); HF_ENDPOINT is honored for mirrors
+      uvx --from 'huggingface_hub[hf_xet]' hf download "$repo" --local-dir "$dest" || die "download failed"
+      ok "downloaded. It now shows up in: lms ls" ;;
+    list) find_lms; [ -n "$LMS" ] || die "lms not found"; "$LMS" ls ;;
+    *) die "usage: nestgate model [recommend|pull [owner/repo]|list]" ;;
+  esac
+}
+
+cmd_autostart() {
+  require_init; ensure_dirs
+  case "${1:-}" in
+    on)
+      dry && { say "would write $PLIST"; return 0; }
+      mkdir -p "$HOME/Library/LaunchAgents"
+      esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+      cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>$(esc "$SELF_DIR/nestgate")</string><string>up</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>NESTGATE_HOME</key><string>$(esc "$NESTGATE_HOME")</string>
+    <key>NESTGATE_BOOT</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>$(esc "$RUN_DIR/autostart.log")</string>
+  <key>StandardErrorPath</key><string>$(esc "$RUN_DIR/autostart.log")</string>
+</dict></plist>
+EOF
+      chmod 600 "$PLIST"
+      launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1
+      launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || launchctl load -w "$PLIST" 2>/dev/null || die "launchctl failed"
+      ok "autostart on: runs 'nestgate up' after you log in to macOS" ;;
+    off)
+      launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || launchctl unload -w "$PLIST" >/dev/null 2>&1
+      rm -f "$PLIST"; ok "autostart off (running services are not stopped)" ;;
+    *) die "usage: nestgate autostart on|off" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------- doctor
+BAD=0
+chk() { # $1 label, $2 how to fix, rest = test command
+  label=$1; fix=$2; shift 2
+  if "$@" >/dev/null 2>&1; then ok "$label"; else warn "$label - $fix"; BAD=1; fi
+}
+is_apple_silicon() { [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ]; }
+secrets_private() {
+  perm=$(stat -f '%Lp' "$SECRETS_FILE" 2>/dev/null || stat -c '%a' "$SECRETS_FILE" 2>/dev/null)
+  [ "$perm" = 600 ]
+}
+gate_secret_ok() { [ ${#GATE_SECRET} -ge 32 ]; }
+model_downloaded() {
+  [ -d "$HOME/.lmstudio/models/$MODEL" ] && return 0
+  name=$(basename "$MODEL" | tr '[:upper:]' '[:lower:]' | sed 's/-mlx.*//; s/-[0-9]bit.*//')
+  find_lms; [ -n "$LMS" ] && "$LMS" ls 2>/dev/null | tr '[:upper:]' '[:lower:]' | grep -q "$name"
+}
+no_stray_tunnels() { [ -z "$(other_tunnels)" ]; }
+lan_listeners() { # our ports listening on anything but loopback
+  have lsof || return 0
+  for p in "$LMS_PORT" "$WEBUI_PORT" "$GATE_PORT"; do
+    lsof -nP -iTCP:"$p" -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | grep -v -E '^(127\.0\.0\.1|\[::1\]|localhost):' | sed "s/^/:$p=/"
+  done
+}
+loopback_only() { [ -z "$(lan_listeners)" ]; }
+cmd_doctor() {
+  [ -f "$CONFIG_FILE" ] && load_config
+  BAD=0
+  say "${C_B}nestgate doctor${C_0} (v$VERSION, home $NESTGATE_HOME)"
+  chk "macOS on Apple Silicon" "MLX models need an Apple Silicon Mac" is_apple_silicon
+  chk "config present" "run: nestgate init" test -f "$CONFIG_FILE"
+  chk "LM Studio CLI" "brew install --cask lm-studio, open it once, then ~/.lmstudio/bin/lms bootstrap" have lms_cli
+  chk "uv (runs Open WebUI)" "brew install uv" have uvx
+  chk "python3 (gate)" "xcode-select --install" have python3
+  [ "$MODE" != local ] && chk "cloudflared" "brew install cloudflared" have cloudflared
+  [ -f "$SECRETS_FILE" ] && chk "secrets file is private (600)" "chmod 600 $SECRETS_FILE" secrets_private
+  [ "$MODE" != local ] && chk "tunnel token set" "run: nestgate init" test -n "$TUNNEL_TOKEN"
+  [ "$MODE" = worker ] && chk "gate secret set (32+ chars)" "run: nestgate init" gate_secret_ok
+  [ -n "$MODEL" ] && chk "model downloaded: $MODEL" "run: nestgate model pull" model_downloaded
+  chk "services listen on loopback only" "found $(lan_listeners | tr '\n' ' ')- in LM Studio turn off 'Serve on Local Network' or turn on its API token" loopback_only
+  chk "LM Studio server answers" "run: nestgate up lms (or LM Studio > Developer > Start server)" lms_ok
+  chk "Open WebUI answers" "run: nestgate up webui, then: nestgate logs webui" webui_ok
+  [ "$MODE" = worker ] && chk "gate rejects requests without the secret" "run: nestgate up gate" gate_deny
+  if [ "$MODE" != local ]; then
+    chk "tunnel connected" "run: nestgate up tunnel, then: nestgate logs tunnel" tunnel_ok
+    chk "no stray cloudflared connectors" "pids $(other_tunnels)- extra connectors of one tunnel make requests fail at random" no_stray_tunnels
+  fi
+  free=$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/{print $2}')
+  say "  memory: $(ram_gb) GB, free ${free:-?}"
+  if [ "$BAD" = 0 ]; then ok "all good"; else say "fix the items marked ! and run doctor again"; fi
+  return "$BAD"
+}
+
+# ---------------------------------------------------------------------------------------------- init
+ask() { # $1 prompt, $2 default -> REPLY
+  if [ -n "${NESTGATE_NONINTERACTIVE:-}" ]; then REPLY=$2; return; fi
+  printf '%s%s: ' "$1" "${2:+ [$2]}"; read -r REPLY || REPLY=""
+  [ -n "$REPLY" ] || REPLY=$2
+}
+ask_secret() { # $1 prompt -> REPLY (not echoed)
+  printf '%s: ' "$1"
+  stty -echo 2>/dev/null; read -r REPLY || REPLY=""; stty echo 2>/dev/null; printf '\n'
+}
+
+cmd_init() {
+  ensure_dirs
+  [ -f "$CONFIG_FILE" ] && load_config
+  say "${C_B}nestgate init${C_0} - answers are saved in $NESTGATE_HOME"
+  say ""
+  say "Where will you use it?"
+  say "  local   only on this Mac (nothing exposed)"
+  say "  tunnel  from anywhere via your own domain on Cloudflare, Open WebUI login"
+  say "  worker  from anywhere, with a Cloudflare Worker login (password + 2FA code)"
+  ask "mode" "${NESTGATE_MODE:-$MODE}"; MODE=$REPLY
+  case "$MODE" in local|tunnel|worker) ;; *) die "mode must be local, tunnel or worker" ;; esac
+
+  r=$(ram_gb); rec=$(recommend_model "$r" | cut -d'|' -f1)
+  say ""
+  say "This Mac has ${r} GB of memory. Recommended model: $rec"
+  ask "model (Hugging Face repo)" "${NESTGATE_MODEL:-${MODEL:-$rec}}"; MODEL=$REPLY
+
+  if [ "$MODE" != local ]; then
+    say ""
+    say "Cloudflare: Zero Trust > Networks > Tunnels > Create a tunnel (Cloudflared), copy the token"
+    say "(the long eyJ... string in the install command). Then add a Public Hostname that points to:"
+    if [ "$MODE" = tunnel ]; then say "  HTTP  localhost:$WEBUI_PORT"; else say "  HTTP  localhost:$GATE_PORT   (the gate; never point the tunnel at $WEBUI_PORT in worker mode)"; fi
+    ask "public URL people will open" "${NESTGATE_PUBLIC_URL:-$PUBLIC_URL}"; PUBLIC_URL=$REPLY
+    if [ -n "${NESTGATE_TUNNEL_TOKEN:-}" ]; then TUNNEL_TOKEN=$NESTGATE_TUNNEL_TOKEN
+    elif [ -z "$TUNNEL_TOKEN" ] || [ -z "${NESTGATE_NONINTERACTIVE:-}" ]; then
+      ask_secret "tunnel token (input hidden${TUNNEL_TOKEN:+, Enter keeps the current one})"
+      [ -n "$REPLY" ] && TUNNEL_TOKEN=$REPLY
+    fi
+    [ -n "$TUNNEL_TOKEN" ] || die "a tunnel token is required for mode $MODE"
+  fi
+
+  # generated once, kept on re-init
+  [ -n "$WEBUI_SECRET_KEY" ] || WEBUI_SECRET_KEY=$(rand 48)
+  [ -n "$GATE_SECRET" ] || GATE_SECRET=$(rand 32)
+  [ -n "$WEBUI_ADMIN_EMAIL" ] || WEBUI_ADMIN_EMAIL="admin@nestgate.local"
+  [ -n "$WEBUI_ADMIN_PASSWORD" ] || WEBUI_ADMIN_PASSWORD=$(rand 12)
+  write_config; write_secrets
+  ok "saved $CONFIG_FILE and $SECRETS_FILE (600)"
+  [ "$MODE" = worker ] && say "worker mode: deploy worker/ with UPSTREAM_SECRET = GATE_SECRET from $SECRETS_FILE (see README)"
+  say ""
+  say "next:"
+  say "  nestgate model pull     # download $MODEL (skip if you have it)"
+  say "  nestgate up             # start everything"
+  say "  nestgate autostart on   # start again after reboots"
+}
+
+# ---------------------------------------------------------------------------------------------- lock + main
+lock() {
+  dry && return 0
+  l="$RUN_DIR/nestgate.lock"
+  if [ -f "$l" ] && alive "$(cat "$l" 2>/dev/null)"; then die "another nestgate command is running (pid $(cat "$l"))"; fi
+  echo $$ > "$l"; trap 'rm -f "$l"' EXIT; trap 'exit 130' INT TERM
+}
+
+usage() {
+  cat <<EOF
+nestgate $VERSION - private AI on your Mac (LM Studio + Open WebUI + Cloudflare)
+
+usage: nestgate <command> [args]
+
+  init                 set up (mode, model, Cloudflare token); safe to re-run
+  up [component]       start what is not running (components: lms webui gate tunnel)
+  restart [component]  restart (LM Studio only when named)
+  down [component]     stop Open WebUI, gate and tunnel (LM Studio only when named)
+  status               show what is running
+  doctor               check setup and explain how to fix problems
+  logs [name] [-f]     show logs: nestgate lms webui gate tunnel
+  model [recommend|pull [repo]|list]
+  admin                where the Open WebUI admin login is
+  share                temporary public link (trycloudflare.com), no domain needed
+  url [qr]             print the address (qr: also as a QR code for your phone)
+  uninstall            stop, remove autostart and delete nestgate's data (asks first)
+  autostart on|off     start after login (launchd)
+  version
+
+env: NESTGATE_HOME (default ~/.config/nestgate), DRY_RUN=1, NO_COLOR=1
+EOF
+}
+
+main() {
+  cmd=${1:-help}; [ $# -gt 0 ] && shift
+  case "$cmd" in
+    help|-h|--help) usage; return 0 ;;
+    version|-v|--version) echo "nestgate $VERSION"; return 0 ;;
+    init) cmd_init "$@"; return ;;
+    model) cmd_model "$@"; return ;;
+    doctor) cmd_doctor; return ;;
+    uninstall) NESTGATE_NONINTERACTIVE="" cmd_uninstall; return ;;
+  esac
+  load_config
+  if [ "${NESTGATE_BOOT:-0}" = 1 ]; then sleep 15; fi   # after login: let network and LM Studio settle
+  case "$cmd" in
+    up|start) cmd_up "$@" ;;
+    down|stop) cmd_down "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status) cmd_status ;;
+    logs) cmd_logs "$@" ;;
+    admin) cmd_admin ;;
+    share) cmd_share ;;
+    url) cmd_url "$@" ;;
+    autostart) cmd_autostart "$@" ;;
+    *) usage >&2; return 64 ;;
+  esac
+}
+
+main "$@"

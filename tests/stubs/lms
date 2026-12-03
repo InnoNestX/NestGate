@@ -1,0 +1,12 @@
+#!/bin/sh
+# fake LM Studio CLI: "server start --port N" runs fake_server in the background, "server stop" kills it
+D=$(cd "$(dirname "$0")/.." && pwd)
+echo "lms $*" >> "$STUB_LOG"
+case "$1 $2" in
+  "server start")
+    port=1234; [ "$3" = "--port" ] && port=$4
+    nohup python3 "$D/fake_server.py" lms "$port" >/dev/null 2>&1 &
+    echo $! > "$STUB_STATE/lms.pid"; echo "Success! Server is now running on port $port" ;;
+  "server stop") [ -f "$STUB_STATE/lms.pid" ] && kill "$(cat "$STUB_STATE/lms.pid")" 2>/dev/null; rm -f "$STUB_STATE/lms.pid" ;;
+  "ls "*) echo "qwen3.5-9b" ;;
+esac

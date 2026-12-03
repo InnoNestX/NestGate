@@ -1,0 +1,30 @@
+// Copy to wrangler.jsonc and replace every example.com / <...> value.
+// The Worker serves: www.<domain> (home + sign-in) and chat.<domain> (Open WebUI behind sign-in).
+{
+  "name": "nestgate",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "example.com", "custom_domain": true },
+    { "pattern": "www.example.com", "custom_domain": true },
+    { "pattern": "chat.example.com", "custom_domain": true }
+  ],
+  "vars": {
+    "ROOT_DOMAIN": "example.com",
+    "BRAND": "NestGate",
+    "UI_MODE": "openwebui",
+    // Tunnel public hostname that points to the gate on your Mac (HTTP localhost:8081). Pick a random name.
+    "OWU_ORIGIN": "https://gate-<random>.example.com",
+    // comma-separated Worker usernames that become Open WebUI admins
+    "OWU_ADMINS": "admin",
+    "OWU_EMAIL_DOMAIN": "nestgate.local"
+  },
+  // create with: npx wrangler kv namespace create RL   (and FILES)
+  "kv_namespaces": [
+    { "binding": "RL", "id": "<kv id>" },
+    { "binding": "FILES", "id": "<kv id>" }
+  ],
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true }
+}
