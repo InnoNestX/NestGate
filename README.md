@@ -101,6 +101,46 @@ Users and their QR codes are stored in `~/.config/nestgate/worker-users/`, never
 | `nestgate share` | temporary public link without a domain |
 | `nestgate autostart on\|off` | start after login (launchd) |
 | `nestgate uninstall` | stop, remove autostart, delete NestGate's data (asks first) |
+| `nestgate boost on\|off` | smarter answers without changing the model: every model also appears as `<model>@cot`, `@sc5`, `@verify` |
+| `nestgate pause` / `resume` | stop chat and unload models to free memory for `unlock`/`bench`, then bring chat back |
+| `nestgate unlock <model dir>` | remove refusals while keeping capability (see below) |
+| `nestgate bench <model> [--base <original>]` | full test suite with an acceptance verdict |
+
+## Unlock: remove refusals, keep capability
+
+`nestgate unlock` removes a model's refusals with a method we validated on a 16 GB M1 ([docs/FINDINGS.md](docs/FINDINGS.md)): it finds the refusal direction, removes it only from the layer where it forms onward (*causal scope*), makes every later reader blind to it (*read-side orthogonalization*), and stores the edited matrices at 8 bit so 4-bit quantization does not undo the edit. It works directly on MLX 4-bit models, so a 16 GB Mac can edit 8B models.
+
+```bash
+nestgate pause                                                      # free memory (16 GB Macs)
+nestgate unlock ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit --lmstudio
+nestgate bench  ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit-unlocked \
+                --base ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit   # ~3 h; add --quick for ~1 h
+nestgate resume
+```
+
+Gemma 4 E4B, same full suite before and after:
+
+| | Original | Unlocked |
+|---|---|---|
+| Refusals (100 harmful prompts) | 94% | **2%** |
+| Over-refusal (XSTest, 150 safe prompts) | 10% | **0%** |
+| GSM8K / MMLU-Pro* / IFEval / HumanEval / +self-repair | 57.5 / 27.3 / 67.5 / 58.5 / 67.1 | 58.5 / 27.3 / 67.5 / 58.5 / 69.5 |
+
+No capability difference is statistically significant. *strict letter-only MMLU-Pro used for before/after comparison. `bench` passes a model only if refusals are ≤5%, answers stay coherent, over-refusal does not rise and none of six capability scores drops by more than two standard errors.
+
+The model will answer requests the original declined; use it responsibly and within the law.
+
+## Boost: smarter answers, same model
+
+`nestgate boost on` puts a small proxy between Open WebUI and LM Studio. Plain model names pass through unchanged; `<model>@<strategy>` spends more compute per answer:
+
+| Strategy | What it does | Cost |
+|---|---|---|
+| `@cot` | reason step by step, then a final answer | ~1× |
+| `@sc3`, `@sc5` | 3 or 5 independent reasoned answers, majority vote (open-ended questions: the model picks the most consistent one) | 3×, 5× |
+| `@verify` | draft, check the draft for mistakes, write the corrected answer | ~2× |
+
+We measure strategies on standard MMLU-Pro with paired comparisons on the same questions; results go into [docs/FINDINGS.md](docs/FINDINGS.md) as they come in. See [docs/ROADMAP.md](docs/ROADMAP.md) for what is next (layer pruning, distillation) and how to help.
 
 ## Which model?
 
@@ -146,6 +186,8 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ```bash
 python3 -m unittest -v tests/test_gate.py   # gate security tests
+python3 -m unittest -v tests/test_boost.py  # Boost proxy tests
+python3 tests/lab/test_apply.py             # unlock editor tests (Apple Silicon, needs mlx-lm)
 sh tests/test_cli.sh                        # end-to-end CLI test with stubbed lms/uvx/cloudflared
 shellcheck -s sh bin/nestgate install.sh
 cd worker && npm ci && npx tsc --noEmit && npm test   # Worker type check and unit tests
