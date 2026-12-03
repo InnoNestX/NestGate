@@ -148,9 +148,12 @@ Hugging Face 上任何 MLX 模型都能用：`nestgate model pull 作者/仓库�
 python3 -m unittest -v tests/test_gate.py   # 校验网关的安全测试
 sh tests/test_cli.sh                        # 命令行端到端测试（用假的 lms/uvx/cloudflared）
 shellcheck -s sh bin/nestgate install.sh
+cd worker && npm ci && npx tsc --noEmit && npm test   # Worker 的类型检查和单元测试
 ```
 
 测试使用随机端口和临时的 `NESTGATE_HOME`，不会影响你正在用的环境。
+
+Worker 用 TypeScript 编写（`worker/src/index.ts`）。`wrangler deploy` 会自己编译，不需要额外的构建步骤。Worker 的单元测试用 Node 自带的测试运行器，直接运行 TypeScript（需要 Node.js 22.18 或更新版本，CI 用的是 26）。测试用内存里的 KV 和模拟的 Open WebUI，不需要 Cloudflare 账号。
 
 ## 许可证
 

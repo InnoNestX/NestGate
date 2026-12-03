@@ -36,3 +36,6 @@ jobs:
       - name: worker type check
         working-directory: worker
         run: npx tsc --noEmit
+      - name: worker unit tests
+        working-directory: worker
+        run: npm test
