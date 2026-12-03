@@ -1,7 +1,7 @@
 // Page templates for the public site (www). All visible text is English.
 
-export function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+export function escapeHtml(s: unknown): string {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as Record<string, string>)[c]);
 }
 
 export const BASE_CSS = String.raw`
@@ -72,15 +72,24 @@ input.code{letter-spacing:.6em;text-align:center;font-size:22px;font-weight:700}
 @media (max-width:860px){.hero .grid,.cards,.price{grid-template-columns:1fr}nav.main{display:none}.hero{padding:48px 0 32px}}
 `;
 
-const LOGO = (brand) => `<svg viewBox="0 0 32 32" role="img" aria-label="${escapeHtml(brand)} logo"><rect width="32" height="32" rx="8" fill="#4f46e5"/><path d="M9 22V10M16 22V10M23 22V10M6.5 14.5h19M6.5 18.5h19" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"/></svg>`;
+const LOGO = (brand: string): string => `<svg viewBox="0 0 32 32" role="img" aria-label="${escapeHtml(brand)} logo"><rect width="32" height="32" rx="8" fill="#4f46e5"/><path d="M9 22V10M16 22V10M23 22V10M6.5 14.5h19M6.5 18.5h19" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"/></svg>`;
 
 const FAVICON = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M9 22V10M16 22V10M23 22V10M6.5 14.5h19M6.5 18.5h19' stroke='white' stroke-width='2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">`;
 
-export function shell({ title, body, nonce, css = BASE_CSS, extraHead = "", lang = "en" }) {
+export interface ShellOptions {
+  title: string;
+  body: string;
+  nonce: string;
+  css?: string;
+  extraHead?: string;
+  lang?: string;
+}
+
+export function shell({ title, body, nonce, css = BASE_CSS, extraHead = "", lang = "en" }: ShellOptions): string {
   return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title>${FAVICON}<style>${css}</style>${extraHead}</head><body>${body}</body></html>`;
 }
 
-export function homePage(brand, nonce) {
+export function homePage(brand: string, nonce: string): string {
   const b = escapeHtml(brand);
   const body = `
 <header class="top"><div class="wrap">
@@ -159,11 +168,11 @@ export function homePage(brand, nonce) {
   return shell({ title: `${brand} | Workflow intelligence for operations teams`, body, nonce });
 }
 
-function authFrame(brand, inner) {
+function authFrame(brand: string, inner: string): string {
   return `<div class="center"><div class="auth"><a class="brand" href="/" aria-label="${escapeHtml(brand)} home">${LOGO(brand)}<span>${escapeHtml(brand)}</span></a><div class="panel">${inner}</div><div class="fine">&copy; 2026 ${escapeHtml(brand)} Systems, Inc.</div></div></div>`;
 }
 
-export function loginPage(brand, nonce, error = "") {
+export function loginPage(brand: string, nonce: string, error = ""): string {
   const err = error ? `<div class="err" role="alert">${escapeHtml(error)}</div>` : "";
   const inner = `<div class="steps" aria-hidden="true"><i class="on"></i><i></i></div>
 <h1>Sign in to your workspace</h1><p class="sub">Step 1 of 2: enter your account credentials.</p>
@@ -175,7 +184,7 @@ export function loginPage(brand, nonce, error = "") {
   return shell({ title: `Sign in | ${brand}`, body: authFrame(brand, inner), nonce });
 }
 
-export function otpPage(brand, nonce, error = "") {
+export function otpPage(brand: string, nonce: string, error = ""): string {
   const err = error ? `<div class="err" role="alert">${escapeHtml(error)}</div>` : "";
   const inner = `<div class="steps" aria-hidden="true"><i class="on"></i><i class="on"></i></div>
 <h1>Two-step verification</h1><p class="sub">Step 2 of 2: enter the 6-digit code from your authenticator app.</p>
@@ -186,7 +195,7 @@ export function otpPage(brand, nonce, error = "") {
   return shell({ title: `Verify your sign-in | ${brand}`, body: authFrame(brand, inner), nonce });
 }
 
-export function messagePage(brand, nonce, heading, text, status = 200) {
+export function messagePage(brand: string, nonce: string, heading: string, text: string, status = 200): string {
   const inner = `<h1>${escapeHtml(heading)}</h1><p class="sub">${escapeHtml(text)}</p><a class="btn primary" href="/">Back to home</a>`;
   return shell({ title: `${heading} | ${brand}`, body: authFrame(brand, inner), nonce });
 }

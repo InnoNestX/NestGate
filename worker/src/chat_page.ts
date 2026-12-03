@@ -1,5 +1,5 @@
 // Workspace UI served on the chat host after sign-in. All visible text is English.
-import { BASE_CSS, shell, escapeHtml } from "./pages.js";
+import { BASE_CSS, shell, escapeHtml } from "./pages.ts";
 
 const CSS = BASE_CSS + String.raw`
 [hidden]{display:none!important}
@@ -445,7 +445,7 @@ showEmpty();loadEngines();
 
 const LOGO = `<svg viewBox="0 0 32 32" role="img" aria-label="标志"><rect width="32" height="32" rx="8" fill="#4f46e5"/><path d="M9 22V10M16 22V10M23 22V10M6.5 14.5h19M6.5 18.5h19" stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"/></svg>`;
 
-export function chatPage(brand, user, nonce) {
+export function chatPage(brand: string, user: string, nonce: string): string {
   const body = BODY
     .replaceAll("%%BRAND%%", escapeHtml(brand))
     .replaceAll("%%LOGO%%", LOGO)

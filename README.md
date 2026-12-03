@@ -148,9 +148,12 @@ See [SECURITY.md](SECURITY.md) to report a vulnerability.
 python3 -m unittest -v tests/test_gate.py   # gate security tests
 sh tests/test_cli.sh                        # end-to-end CLI test with stubbed lms/uvx/cloudflared
 shellcheck -s sh bin/nestgate install.sh
+cd worker && npm ci && npx tsc --noEmit && npm test   # Worker type check and unit tests
 ```
 
 The tests use random ports and a temporary `NESTGATE_HOME`, so they never touch your real setup.
+
+The Worker is written in TypeScript (`worker/src/index.ts`). `wrangler deploy` compiles it itself, so there is no build step. Its unit tests use Node's built-in test runner, which runs the TypeScript directly (Node.js 22.18 or newer; CI uses 26). They run against an in-memory KV and a mocked Open WebUI, so they need no Cloudflare account.
 
 ## License
 
