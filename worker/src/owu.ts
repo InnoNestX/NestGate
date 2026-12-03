@@ -99,8 +99,15 @@ export async function owuProxy(request: Request, env: Env, url: URL, user: strin
   if (resp.status === 403 && resp.headers.get("x-gate") === "deny") return { error: 502 }; // secret mismatch at the gate
   const rh = new Headers(resp.headers);
   rh.delete("x-gate");
+  // Redirects to the gate's own origin are moved onto the chat host. Compare parsed origins, not a
+  // string prefix: "https://gate.example.com.evil.test" and "https://gate.example.com@evil.test"
+  // also start with the gate origin. Relative Locations do not parse and stay as they are.
   const loc = rh.get("location");
-  if (loc && loc.startsWith(up.origin)) rh.set("location", url.origin + loc.slice(up.origin.length));
+  if (loc) {
+    let abs: URL | null = null;
+    try { abs = new URL(loc); } catch { /* relative */ }
+    if (abs && abs.origin === up.origin) rh.set("location", url.origin + abs.pathname + abs.search + abs.hash);
+  }
   const ct = (rh.get("content-type") || "").toLowerCase();
   if (ct.includes("text/event-stream") || ct.includes("application/x-ndjson")) {
     rh.set("cache-control", "no-cache, no-transform");

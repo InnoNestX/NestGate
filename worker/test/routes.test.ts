@@ -95,6 +95,24 @@ describe("redirects stay on our hosts", () => {
     assert.equal(r.headers.get("location"), `${CHAT}/auth?redirect=%2Fc%2F1`);
   });
 
+  it("rewrites only the gate origin itself, not look-alike hosts", async () => {
+    const b = new Browser(t.env);
+    await b.signIn(ALICE);
+    const redirectTo = async (location: string): Promise<string | null> => {
+      up.handler = () => new Response(null, { status: 302, headers: { location } });
+      return (await b.get(`${CHAT}/`)).headers.get("location");
+    };
+    // foreign hosts that merely start with the gate origin are passed through untouched,
+    // never turned into chat.example.com.evil.test or chat.example.com@evil.test
+    for (const foreign of [`${OWU_ORIGIN}.evil.test/x`, `${OWU_ORIGIN}@evil.test/x`, `${OWU_ORIGIN}:443@evil.test/x`, `${OWU_ORIGIN}-evil.test/x`]) {
+      assert.equal(await redirectTo(foreign), foreign);
+    }
+    // the gate origin in any spelling lands on the chat host
+    assert.equal(await redirectTo(`${OWU_ORIGIN}:443/x?y=1#z`), `${CHAT}/x?y=1#z`);
+    assert.equal(await redirectTo("HTTPS://GATE-TEST.example.com/x"), `${CHAT}/x`);
+    assert.equal(await redirectTo(OWU_ORIGIN), `${CHAT}/`);
+  });
+
   it("leaves relative upstream redirects alone", async () => {
     const b = new Browser(t.env);
     await b.signIn(ALICE);
