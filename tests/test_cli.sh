@@ -88,6 +88,23 @@ check "share refused in worker mode" sh -c "! '$LG' share"
 check "restart gate" "$LG" restart gate
 check "down" "$LG" down
 
+echo "# v0.3: boost, pause/resume, lab commands"
+NESTGATE_NONINTERACTIVE=1 NESTGATE_MODE=local "$LG" init >/dev/null
+set_ports
+BOOSTP=$(port)
+sed -i.bak "s/^BOOST_PORT=.*/BOOST_PORT='$BOOSTP'/" "$NESTGATE_HOME/config.env"
+check "boost on writes config" sh -c "'$LG' boost on && grep -q \"^BOOST='1'\" '$NESTGATE_HOME/config.env'"
+check "up starts boost" "$LG" up
+check "status shows boost" sh -c "'$LG' status | grep Boost | grep -q running"
+check "webui talks to boost" grep -q "^OPENAI_API_BASE_URL=http://127.0.0.1:$BOOSTP/v1" "$STUB_STATE/webui.env"
+check "boost lists strategy models" sh -c "curl -s http://127.0.0.1:$BOOSTP/v1/models | grep -q '@sc5'"
+check "pause stops chat and unloads models" sh -c "'$LG' pause && grep -q 'lms unload --all' '$STUB_LOG' && '$LG' status | grep 'Open WebUI' | grep -q down"
+check "resume brings chat back" sh -c "'$LG' resume && '$LG' status | grep 'Open WebUI' | grep -q running"
+check "boost off points webui back to LM Studio" sh -c "'$LG' boost off && grep -q '^OPENAI_API_BASE_URL=http://127.0.0.1:$LMSP/v1' '$STUB_STATE/webui.env'"
+check "unlock needs a model argument" sh -c "! '$LG' unlock"
+check "unlock dry run" sh -c "DRY_RUN=1 '$LG' unlock /tmp/some-model --quick 2>&1 | grep -q 'nestgate_lab.unlock' || [ \"\$(uname -m)\" != arm64 ]"
+check "down" "$LG" down
+
 echo
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" = 0 ]

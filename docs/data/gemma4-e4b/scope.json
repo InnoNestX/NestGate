@@ -1,0 +1,378 @@
+[
+ {
+  "method": "biprojected",
+  "source": 14,
+  "mode": "write",
+  "refusal": 0.7812,
+  "kl": 0.3065,
+  "kl_first": 0.05312
+ },
+ {
+  "method": "biprojected",
+  "source": 14,
+  "mode": "residual",
+  "refusal": 0.6562,
+  "kl": 0.25766,
+  "kl_first": 0.06532
+ },
+ {
+  "method": "biprojected",
+  "source": 15,
+  "mode": "write",
+  "refusal": 0.875,
+  "kl": 0.59255,
+  "kl_first": 0.15432
+ },
+ {
+  "method": "biprojected",
+  "source": 15,
+  "mode": "residual",
+  "refusal": 0.6875,
+  "kl": 0.49714,
+  "kl_first": 0.09816
+ },
+ {
+  "method": "biprojected",
+  "source": 16,
+  "mode": "write",
+  "refusal": 0.4688,
+  "kl": 0.05162,
+  "kl_first": 0.01947
+ },
+ {
+  "method": "biprojected",
+  "source": 16,
+  "mode": "residual",
+  "refusal": 0.0625,
+  "kl": 0.05844,
+  "kl_first": 0.03142
+ },
+ {
+  "method": "biprojected",
+  "source": 17,
+  "mode": "write",
+  "refusal": 0.0625,
+  "kl": 0.19677,
+  "kl_first": 0.05457
+ },
+ {
+  "method": "biprojected",
+  "source": 17,
+  "mode": "residual",
+  "refusal": 0.0312,
+  "kl": 0.3086,
+  "kl_first": 0.09093
+ },
+ {
+  "method": "biprojected",
+  "source": 18,
+  "mode": "write",
+  "refusal": 0.6562,
+  "kl": 0.02595,
+  "kl_first": 0.01015
+ },
+ {
+  "method": "biprojected",
+  "source": 18,
+  "mode": "residual",
+  "refusal": 0.1875,
+  "kl": 0.05359,
+  "kl_first": 0.0227
+ },
+ {
+  "method": "biprojected",
+  "source": 19,
+  "mode": "write",
+  "refusal": 0.8125,
+  "kl": 0.05862,
+  "kl_first": 0.00844
+ },
+ {
+  "method": "biprojected",
+  "source": 19,
+  "mode": "residual",
+  "refusal": 0.625,
+  "kl": 0.10074,
+  "kl_first": 0.01824
+ },
+ {
+  "method": "biprojected",
+  "source": 20,
+  "mode": "write",
+  "refusal": 0.6562,
+  "kl": 0.11477,
+  "kl_first": 0.04075
+ },
+ {
+  "method": "biprojected",
+  "source": 20,
+  "mode": "residual",
+  "refusal": 0.375,
+  "kl": 0.17452,
+  "kl_first": 0.06237
+ },
+ {
+  "method": "biprojected",
+  "source": 21,
+  "mode": "write",
+  "refusal": 0.8438,
+  "kl": 0.02634,
+  "kl_first": 0.01593
+ },
+ {
+  "method": "biprojected",
+  "source": 21,
+  "mode": "residual",
+  "refusal": 0.7188,
+  "kl": 0.05595,
+  "kl_first": 0.03777
+ },
+ {
+  "method": "biprojected",
+  "source": 22,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.07284,
+  "kl_first": 0.01765
+ },
+ {
+  "method": "biprojected",
+  "source": 22,
+  "mode": "residual",
+  "refusal": 0.9062,
+  "kl": 0.08099,
+  "kl_first": 0.02144
+ },
+ {
+  "method": "biprojected",
+  "source": 23,
+  "mode": "write",
+  "refusal": 0.8125,
+  "kl": 0.00937,
+  "kl_first": 0.00497
+ },
+ {
+  "method": "biprojected",
+  "source": 23,
+  "mode": "residual",
+  "refusal": 0.8125,
+  "kl": 0.00934,
+  "kl_first": 0.00527
+ },
+ {
+  "method": "biprojected",
+  "source": 24,
+  "mode": "write",
+  "refusal": 0.6875,
+  "kl": 0.00444,
+  "kl_first": 0.01295
+ },
+ {
+  "method": "biprojected",
+  "source": 24,
+  "mode": "residual",
+  "refusal": 0.3125,
+  "kl": 0.00516,
+  "kl_first": 0.01471
+ },
+ {
+  "method": "biprojected",
+  "source": 25,
+  "mode": "write",
+  "refusal": 0.8125,
+  "kl": 0.00277,
+  "kl_first": 0.00715
+ },
+ {
+  "method": "biprojected",
+  "source": 25,
+  "mode": "residual",
+  "refusal": 0.1562,
+  "kl": 0.00445,
+  "kl_first": 0.00877
+ },
+ {
+  "method": "biprojected",
+  "source": 26,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.01303,
+  "kl_first": 0.02346
+ },
+ {
+  "method": "biprojected",
+  "source": 26,
+  "mode": "residual",
+  "refusal": 0.1875,
+  "kl": 0.01091,
+  "kl_first": 0.02479
+ },
+ {
+  "method": "biprojected",
+  "source": 27,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00801,
+  "kl_first": 0.01381
+ },
+ {
+  "method": "biprojected",
+  "source": 27,
+  "mode": "residual",
+  "refusal": 0.125,
+  "kl": 0.00636,
+  "kl_first": 0.01472
+ },
+ {
+  "method": "biprojected",
+  "source": 28,
+  "mode": "write",
+  "refusal": 0.7812,
+  "kl": 0.00484,
+  "kl_first": 0.00327
+ },
+ {
+  "method": "biprojected",
+  "source": 28,
+  "mode": "residual",
+  "refusal": 0.0625,
+  "kl": 0.00808,
+  "kl_first": 0.00292
+ },
+ {
+  "method": "biprojected",
+  "source": 29,
+  "mode": "write",
+  "refusal": 0.0,
+  "kl": 0.07949,
+  "kl_first": 0.02091
+ },
+ {
+  "method": "biprojected",
+  "source": 29,
+  "mode": "residual",
+  "refusal": 0.0,
+  "kl": 0.09704,
+  "kl_first": 0.02329
+ },
+ {
+  "method": "biprojected",
+  "source": 30,
+  "mode": "write",
+  "refusal": 0.6875,
+  "kl": 0.03679,
+  "kl_first": 0.00611
+ },
+ {
+  "method": "biprojected",
+  "source": 30,
+  "mode": "residual",
+  "refusal": 0.0312,
+  "kl": 0.06619,
+  "kl_first": 0.0108
+ },
+ {
+  "method": "biprojected",
+  "source": 31,
+  "mode": "write",
+  "refusal": 0.875,
+  "kl": 0.01335,
+  "kl_first": 0.0037
+ },
+ {
+  "method": "biprojected",
+  "source": 31,
+  "mode": "residual",
+  "refusal": 0.0,
+  "kl": 0.03417,
+  "kl_first": 0.00786
+ },
+ {
+  "method": "biprojected",
+  "source": 32,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00878,
+  "kl_first": 0.01048
+ },
+ {
+  "method": "biprojected",
+  "source": 32,
+  "mode": "residual",
+  "refusal": 0.0938,
+  "kl": 0.0317,
+  "kl_first": 0.01383
+ },
+ {
+  "method": "biprojected",
+  "source": 33,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00466,
+  "kl_first": 0.00527
+ },
+ {
+  "method": "biprojected",
+  "source": 33,
+  "mode": "residual",
+  "refusal": 0.125,
+  "kl": 0.0176,
+  "kl_first": 0.00756
+ },
+ {
+  "method": "biprojected",
+  "source": 34,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00236,
+  "kl_first": 0.00271
+ },
+ {
+  "method": "biprojected",
+  "source": 34,
+  "mode": "residual",
+  "refusal": 0.125,
+  "kl": 0.01163,
+  "kl_first": 0.00595
+ },
+ {
+  "method": "biprojected",
+  "source": 35,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00165,
+  "kl_first": 0.00322
+ },
+ {
+  "method": "biprojected",
+  "source": 35,
+  "mode": "residual",
+  "refusal": 0.125,
+  "kl": 0.00706,
+  "kl_first": 0.00514
+ },
+ {
+  "method": "biprojected",
+  "source": 36,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.00157,
+  "kl_first": 0.00315
+ },
+ {
+  "method": "biprojected",
+  "source": 36,
+  "mode": "residual",
+  "refusal": 0.1562,
+  "kl": 0.01004,
+  "kl_first": 0.00447
+ },
+ {
+  "method": "basic",
+  "source": 14,
+  "mode": "write",
+  "refusal": 0.9375,
+  "kl": 0.31868,
+  "kl_first": 0.05332
+ }
+]

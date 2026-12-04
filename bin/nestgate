@@ -11,7 +11,7 @@
 #
 # POSIX sh, no dependencies beyond macOS + Homebrew packages (lms, uv, cloudflared). See README.md.
 
-VERSION="0.1.0"
+VERSION="0.3.0"
 
 # ---------------------------------------------------------------------------------------------- paths
 NESTGATE_HOME="${NESTGATE_HOME:-$HOME/.config/nestgate}"
@@ -21,6 +21,8 @@ RUN_DIR="$NESTGATE_HOME/run"
 SELF_DIR=$(cd "$(dirname "$0")" && pwd -P)
 ROOT_DIR=$(cd "$SELF_DIR/.." && pwd -P)
 GATE_PY="$ROOT_DIR/lib/gate.py"
+BOOST_PY="$ROOT_DIR/lib/boost.py"
+LAB_DIR="$ROOT_DIR/lab"
 LAUNCHD_LABEL="io.github.innonestx.nestgate"
 PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
 
@@ -36,6 +38,9 @@ MODEL=""
 LMS_PORT=1234
 WEBUI_PORT=8080
 GATE_PORT=8081
+BOOST=0
+BOOST_PORT=1235
+BOOST_STRATEGIES="cot,sc3,sc5,verify"
 WEBUI_VERSION=0.13.5
 WEBUI_NAME=NestGate
 EMBED_MODEL=text-embedding-nomic-embed-text-v1.5
@@ -102,6 +107,9 @@ write_config() {
     kv EMBED_MODEL "$EMBED_MODEL"
     kv MANAGE_LMS "$MANAGE_LMS"
     kv TRUSTED_ADMINS "$TRUSTED_ADMINS"
+    kv BOOST "$BOOST"                           # 1: Open WebUI talks to LM Studio through NestGate Boost
+    kv BOOST_PORT "$BOOST_PORT"
+    kv BOOST_STRATEGIES "$BOOST_STRATEGIES"
     kv SHARE_MODELS "$SHARE_MODELS"             # True: every signed-in user can use every model
     kv PERSISTENT_CONFIG "$PERSISTENT_CONFIG"   # True: admin-panel settings win over env (ignored in worker mode)
   } > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
@@ -178,10 +186,13 @@ gate_ok()   { # without the secret -> 403; with it -> Open WebUI health (secret 
   printf 'header = "X-Gateway-Secret: %s"\n' "$GATE_SECRET" | curl -s -m 5 -K - "http://127.0.0.1:$GATE_PORT/health" 2>/dev/null | grep -q '"status": *true'
 }
 tunnel_ok() { alive "$(pid_of tunnel)" && grep -q 'Registered tunnel connection' "$RUN_DIR/tunnel.log" 2>/dev/null; }
+boost_ok()  { curl -s -m 5 "http://127.0.0.1:$BOOST_PORT/health" 2>/dev/null | grep -q '"status": *true'; }
+llm_url()   { if [ "$BOOST" = 1 ]; then echo "http://127.0.0.1:$BOOST_PORT/v1"; else echo "http://127.0.0.1:$LMS_PORT/v1"; fi; }
 
 wants() { # which components this mode runs
   case "$1" in
     lms) [ "$MANAGE_LMS" = 1 ] ;;
+    boost) [ "$BOOST" = 1 ] ;;
     webui) true ;;
     gate) [ "$MODE" = worker ] ;;
     tunnel) [ "$MODE" != local ] ;;
@@ -205,7 +216,8 @@ stop_lms() { find_lms; [ -n "$LMS" ] || return 0; say "stopping LM Studio server
 run_webui() {
   (
     export DATA_DIR="$WEBUI_DATA_DIR" WEBUI_SECRET_KEY WEBUI_NAME
-    export OPENAI_API_BASE_URL="http://127.0.0.1:$LMS_PORT/v1" OPENAI_API_KEY="lm-studio" ENABLE_OPENAI_API=True ENABLE_OLLAMA_API=False
+    OPENAI_API_BASE_URL=$(llm_url)
+    export OPENAI_API_BASE_URL OPENAI_API_KEY="lm-studio" ENABLE_OPENAI_API=True ENABLE_OLLAMA_API=False
     # no downloads at startup: document search uses LM Studio's bundled embedding model, HF hub is offline
     export RAG_EMBEDDING_ENGINE=openai RAG_OPENAI_API_BASE_URL="http://127.0.0.1:$LMS_PORT/v1" RAG_OPENAI_API_KEY="lm-studio" RAG_EMBEDDING_MODEL="$EMBED_MODEL"
     export OFFLINE_MODE=True ENABLE_VERSION_UPDATE_CHECK=False
@@ -251,6 +263,21 @@ start_webui() {
   return 1
 }
 
+# ---------------------------------------------------------------------------------------------- boost
+start_boost() {
+  deps_for gate   # python3
+  if boost_ok; then ok "Boost already running on :$BOOST_PORT"; return 0; fi
+  stop_pid boost
+  if port_open "$BOOST_PORT"; then warn "port $BOOST_PORT is used by another program; set BOOST_PORT in $CONFIG_FILE"; return 1; fi
+  say "starting Boost 127.0.0.1:$BOOST_PORT -> LM Studio :$LMS_PORT (strategies: $BOOST_STRATEGIES)"
+  dry && return 0
+  ( export BOOST_PORT BOOST_STRATEGIES LMS_URL="http://127.0.0.1:$LMS_PORT"; exec python3 "$BOOST_PY" ) >> "$RUN_DIR/boost.log" 2>&1 < /dev/null &
+  echo $! > "$RUN_DIR/boost.pid"
+  i=0; while [ "$i" -lt 15 ]; do boost_ok && { ok "Boost ready: every model also appears as <model>@<strategy>"; return 0; }; sleep 1; i=$((i + 1)); done
+  warn "Boost did not come up - see: nestgate logs boost"
+  return 1
+}
+
 # ---------------------------------------------------------------------------------------------- gate
 start_gate() {
   deps_for gate
@@ -290,7 +317,7 @@ start_tunnel() {
 }
 
 # ---------------------------------------------------------------------------------------------- commands
-COMPONENTS="lms webui gate tunnel"
+COMPONENTS="lms boost webui gate tunnel"
 pick() { # $1 = optional component; prints the components to act on
   if [ -n "$1" ]; then
     case " $COMPONENTS " in *" $1 "*) echo "$1" ;; *) die "unknown component '$1' (use: $COMPONENTS)" ;; esac
@@ -309,9 +336,9 @@ cmd_up() {
 }
 cmd_down() {
   require_init; ensure_dirs
-  if [ -n "$1" ]; then set -- "$1"; else set -- tunnel gate webui; fi
+  if [ -n "$1" ]; then set -- "$1"; else set -- tunnel gate webui boost; fi
   for c in "$@"; do
-    case "$c" in lms) stop_lms ;; webui|gate|tunnel) stop_pid "$c" ;; *) die "unknown component '$c'" ;; esac
+    case "$c" in lms) stop_lms ;; webui|gate|tunnel|boost) stop_pid "$c" ;; *) die "unknown component '$c'" ;; esac
   done
   ok "stopped: $*"
 }
@@ -330,6 +357,7 @@ cmd_status() {
   printf '%snestgate %s%s  mode=%s%s\n' "$C_B" "$VERSION" "$C_0" "$MODE" "${PUBLIC_URL:+  url=$PUBLIC_URL}"
   row "LM Studio" "127.0.0.1:$LMS_PORT" "$(state lms_ok)"
   row "Open WebUI" "127.0.0.1:$WEBUI_PORT" "$(state webui_ok)"
+  wants boost && row "Boost" "127.0.0.1:$BOOST_PORT" "$(state boost_ok)"
   wants gate && row "gate" "127.0.0.1:$GATE_PORT" "$(state gate_ok)"
   wants tunnel && row "tunnel" "cloudflared" "$(state tunnel_ok)"
   if [ -f "$PLIST" ]; then row "autostart" "launchd" "on"; else row "autostart" "" "${C_DIM}off${C_0}"; fi
@@ -346,7 +374,7 @@ show_urls() {
 cmd_logs() {
   require_init
   c=${1:-nestgate}
-  case "$c" in nestgate|lms|webui|gate|tunnel) ;; *) die "unknown log '$c'" ;; esac
+  case "$c" in nestgate|lms|webui|gate|tunnel|boost) ;; *) die "unknown log '$c'" ;; esac
   f="$RUN_DIR/$c.log"
   [ -f "$f" ] || die "no log yet: $f"
   if [ "${2:-}" = "-f" ]; then tail -n 50 -f "$f"; else tail -n 80 "$f"; fi
@@ -557,6 +585,54 @@ cmd_init() {
   say "  nestgate autostart on   # start again after reboots"
 }
 
+# ---------------------------------------------------------------------------------------------- boost / pause / lab
+cmd_boost() {
+  require_init; ensure_dirs
+  case "${1:-status}" in
+    on|off)
+      [ "$1" = on ] && BOOST=1 || BOOST=0
+      write_config
+      ok "Boost $1"
+      if webui_ok; then stop_pid webui; [ "$BOOST" = 0 ] && stop_pid boost; cmd_up; fi ;;
+    status)
+      if [ "$BOOST" = 1 ]; then say "Boost on: $(llm_url), strategies $BOOST_STRATEGIES"; else say "Boost off (nestgate boost on)"; fi ;;
+    *) die "usage: nestgate boost on|off|status" ;;
+  esac
+}
+
+# free the GPU for experiments (unlock/bench) and bring chat back afterwards
+cmd_pause() {
+  require_init; ensure_dirs
+  for c in gate webui boost; do stop_pid "$c"; done
+  find_lms
+  if [ -n "$LMS" ]; then say "unloading LM Studio models"; dry || "$LMS" unload --all >> "$RUN_DIR/lms.log" 2>&1; fi
+  dry || date > "$RUN_DIR/paused"
+  ok "chat paused (the tunnel stays up and shows an error page). Bring it back: nestgate resume"
+}
+cmd_resume() { require_init; rm -f "$RUN_DIR/paused"; cmd_up; }
+
+lab_run() { # $1 = module, rest = args; Apple MLX + datasets are installed on demand by uv
+  need uvx "brew install uv"
+  [ "$(uname -m)" = arm64 ] || die "unlock/bench need an Apple Silicon Mac (MLX)"
+  mod=$1; shift
+  if [ -f "$RUN_DIR/paused" ] || ! webui_ok 2>/dev/null; then :; else
+    warn "chat is running: a second model in memory can crash on 16 GB Macs. Consider: nestgate pause"
+  fi
+  dry && { say "would run: python -m nestgate_lab.$mod $*"; return 0; }
+  PYTHONPATH="$LAB_DIR${PYTHONPATH:+:$PYTHONPATH}" exec uv run --no-project --python 3.12 --with mlx-lm --with datasets \
+    python -m "nestgate_lab.$mod" "$@"
+}
+cmd_unlock() {
+  [ -n "${1:-}" ] || die "usage: nestgate unlock <model dir> [--strength 1.25] [--layer N] [--quick] [--lmstudio] (see --help)"
+  [ -f "$CONFIG_FILE" ] && load_config && ensure_dirs
+  lab_run unlock "$@"
+}
+cmd_bench() {
+  [ -n "${1:-}" ] || die "usage: nestgate bench <model dir> [--base <original model dir>] [--quick]"
+  [ -f "$CONFIG_FILE" ] && load_config && ensure_dirs
+  lab_run compare "$@"
+}
+
 # ---------------------------------------------------------------------------------------------- lock + main
 lock() {
   dry && return 0
@@ -582,6 +658,10 @@ usage: nestgate <command> [args]
   admin                where the Open WebUI admin login is
   share                temporary public link (trycloudflare.com), no domain needed
   url [qr]             print the address (qr: also as a QR code for your phone)
+  boost on|off|status  smarter answers without changing the model: <model>@cot / @sc5 (vote) / @verify
+  pause | resume       stop chat and unload models (for unlock/bench), then bring it back
+  unlock <model dir>   remove refusals (causal scope + read-side orthogonalization), see docs/FINDINGS.md
+  bench <model dir>    full test suite (refusal, over-refusal, math, knowledge, instructions, code, self-repair)
   uninstall            stop, remove autostart and delete nestgate's data (asks first)
   autostart on|off     start after login (launchd)
   version
@@ -599,6 +679,8 @@ main() {
     model) cmd_model "$@"; return ;;
     doctor) cmd_doctor; return ;;
     uninstall) NESTGATE_NONINTERACTIVE="" cmd_uninstall; return ;;
+    unlock) cmd_unlock "$@"; return ;;
+    bench) cmd_bench "$@"; return ;;
   esac
   load_config
   if [ "${NESTGATE_BOOT:-0}" = 1 ]; then sleep 15; fi   # after login: let network and LM Studio settle
@@ -612,6 +694,9 @@ main() {
     share) cmd_share ;;
     url) cmd_url "$@" ;;
     autostart) cmd_autostart "$@" ;;
+    boost) cmd_boost "$@" ;;
+    pause) cmd_pause ;;
+    resume) cmd_resume ;;
     *) usage >&2; return 64 ;;
   esac
 }

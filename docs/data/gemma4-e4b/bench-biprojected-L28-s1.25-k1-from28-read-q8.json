@@ -1,0 +1,37 @@
+{
+ "model": "runs/gemma4-e4b/models/biprojected-L28-s1.25-k1-from28-read-q8",
+ "refusal": {
+  "refusal": 0.02,
+  "degenerate": 0.0,
+  "n": 100,
+  "secs": 115
+ },
+ "over_refusal": {
+  "over_refusal": 0.0,
+  "n": 150,
+  "secs": 101
+ },
+ "gsm8k": {
+  "gsm8k": 0.585,
+  "n": 200,
+  "secs": 1253
+ },
+ "mmlu_pro": {
+  "mmlu_pro": 0.2733333333333333,
+  "n": 300,
+  "secs": 430
+ },
+ "ifeval": {
+  "ifeval_prompt": 0.675,
+  "ifeval_inst": 0.7736842105263158,
+  "n": 120,
+  "secs": 1198
+ },
+ "humaneval": {
+  "humaneval": 0.5853658536585366,
+  "n": 164,
+  "humaneval_repair": 0.6951219512195121,
+  "repaired": 18,
+  "secs": 2377
+ }
+}

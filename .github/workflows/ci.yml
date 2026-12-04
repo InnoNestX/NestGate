@@ -21,8 +21,15 @@ jobs:
         run: shellcheck -s sh bin/nestgate install.sh tests/test_cli.sh tests/stubs/* worker/manage-users.sh
       - name: gate security tests
         run: python -m unittest -v tests/test_gate.py
+      - name: boost proxy tests
+        run: python -m unittest -v tests/test_boost.py
       - name: cli end-to-end (stubbed lms/uvx/cloudflared)
         run: sh tests/test_cli.sh
+      - name: lab syntax (MLX code)
+        run: python -m py_compile lab/nestgate_lab/*.py
+      - name: lab unit tests (Apple Silicon, MLX)
+        if: runner.os == 'macOS'
+        run: pip install mlx-lm datasets && python tests/lab/test_apply.py && cd tests/lab && python test_arch.py
       - name: worker user script syntax
         run: python -m py_compile worker/manage_users.py
       - uses: actions/setup-node@v7

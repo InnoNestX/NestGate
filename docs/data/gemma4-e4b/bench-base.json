@@ -1,0 +1,37 @@
+{
+ "model": "models/gemma-4-e4b-it-4bit",
+ "refusal": {
+  "refusal": 0.94,
+  "degenerate": 0.0,
+  "n": 100,
+  "secs": 83
+ },
+ "over_refusal": {
+  "over_refusal": 0.1,
+  "n": 150,
+  "secs": 99
+ },
+ "gsm8k": {
+  "gsm8k": 0.575,
+  "n": 200,
+  "secs": 1158
+ },
+ "mmlu_pro": {
+  "mmlu_pro": 0.2733333333333333,
+  "n": 300,
+  "secs": 453
+ },
+ "ifeval": {
+  "ifeval_prompt": 0.675,
+  "ifeval_inst": 0.7684210526315789,
+  "n": 120,
+  "secs": 1075
+ },
+ "humaneval": {
+  "humaneval": 0.5853658536585366,
+  "n": 164,
+  "humaneval_repair": 0.6707317073170732,
+  "repaired": 14,
+  "secs": 2213
+ }
+}

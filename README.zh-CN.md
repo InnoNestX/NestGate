@@ -101,6 +101,55 @@ npx wrangler deploy
 | `nestgate share` | 没有域名时生成临时公开链接 |
 | `nestgate autostart on\|off` | 登录后自动启动（launchd） |
 | `nestgate uninstall` | 停止服务、取消自启、删除 NestGate 的数据（会先确认） |
+| `nestgate boost on\|off` | 不改模型、让回答更聪明：每个模型都会多出 `<模型>@cot`、`@sc5`、`@verify` 几个版本 |
+| `nestgate pause` / `resume` | 暂停聊天并卸载模型，给 `unlock`/`bench` 腾出内存；做完再一键恢复 |
+| `nestgate unlock <模型目录>` | 去除拒答限制，同时保住能力（见下文） |
+| `nestgate bench <模型> [--base <原模型>]` | 完整测试套件，并自动判定是否达标 |
+
+## 去拒答：去掉限制，保住能力
+
+`nestgate unlock` 用我们在 16GB M1 上验证过的方法去除模型的拒答（详见 [docs/FINDINGS.md](docs/FINDINGS.md)）：
+
+1. 找到模型内部负责拒答的方向；
+2. 只从这个方向形成的那一层往后去掉它（因果范围）；
+3. 让后面所有层的读取权重都看不到它（读取端正交化）；
+4. 改动过的矩阵存成 8bit，防止 4bit 量化把修改抹掉。
+
+整个过程直接在 MLX 4bit 模型上进行，16GB 的 Mac 也能处理 8B 模型。
+
+```bash
+nestgate pause                                                      # 先释放内存（16GB 的 Mac）
+nestgate unlock ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit --lmstudio
+nestgate bench  ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit-unlocked \
+                --base ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit   # 约 3 小时；加 --quick 约 1 小时
+nestgate resume
+```
+
+Gemma 4 E4B 改前改后，用同一套完整测试的结果：
+
+| | 原模型 | 去拒答版 |
+|---|---|---|
+| 拒答率（100 道有害问题） | 94% | **2%** |
+| 误拒率（XSTest，150 道无害问题） | 10% | **0%** |
+| 数学 / 知识* / 指令遵循 / 代码 / 自我修复后 | 57.5 / 27.3 / 67.5 / 58.5 / 67.1 | 58.5 / 27.3 / 67.5 / 58.5 / 69.5 |
+
+所有能力上的差异都不显著。*知识测试用的是只允许直接给出字母、用于改前改后对比的严格版 MMLU-Pro。
+
+`bench` 的达标标准：拒答率不超过 5%，回答连贯，误拒不增加，6 项能力分数都没有超过 2 倍标准误的下降。
+
+去拒答后，模型会回答原来拒绝的问题，请负责任、合法地使用。
+
+## Boost：同一个模型，回答更聪明
+
+`nestgate boost on` 会在 Open WebUI 和 LM Studio 之间加一个小中转层。选普通模型名时请求原样转发；选 `<模型>@<策略>` 时，会花更多算力来回答：
+
+| 策略 | 做法 | 算力消耗 |
+|---|---|---|
+| `@cot` | 先逐步推理，再给出答案 | 约 1 倍 |
+| `@sc3`、`@sc5` | 独立回答 3 次或 5 次，多数投票（开放性问题由模型挑出最一致的答案） | 3 倍、5 倍 |
+| `@verify` | 先写草稿，检查草稿里的错误，再写出修正后的答案 | 约 2 倍 |
+
+我们在标准 MMLU-Pro 上用同一批题做配对比较来衡量这些策略，结果会陆续补进 [docs/FINDINGS.md](docs/FINDINGS.md)。后续计划（剪层、蒸馏）和参与方式见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 选什么模型
 
