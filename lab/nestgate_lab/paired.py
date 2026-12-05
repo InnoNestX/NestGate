@@ -22,16 +22,17 @@ def main():
     ap.add_argument("a")
     ap.add_argument("b")
     ap.add_argument("--test", default="mmlu_pro")
+    ap.add_argument("--key", default="items", help="per-question field: items (default) or items_repair")
     x = ap.parse_args()
-    A = json.load(open(x.a))[x.test]["items"]
-    B = json.load(open(x.b))[x.test]["items"]
+    A = json.load(open(x.a))[x.test][x.key]
+    B = json.load(open(x.b))[x.test][x.key]
     common = sorted(set(A) & set(B))
     a_only = sum(1 for q in common if A[q] and not B[q])
     b_only = sum(1 for q in common if B[q] and not A[q])
     acc_a = sum(A[q] for q in common) / len(common)
     acc_b = sum(B[q] for q in common) / len(common)
     p = mcnemar(a_only, b_only)
-    print(json.dumps({"questions": len(common), "A": round(acc_a, 4), "B": round(acc_b, 4), "B_minus_A": round(acc_b - acc_a, 4),
+    print(json.dumps({"test": x.test, "questions": len(common), "A": round(acc_a, 4), "B": round(acc_b, 4), "B_minus_A": round(acc_b - acc_a, 4),
                       "only_A_right": a_only, "only_B_right": b_only, "p_value": round(p, 4),
                       "significant": p < 0.05}, ensure_ascii=False))
 

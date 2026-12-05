@@ -8,7 +8,15 @@ For every model LM Studio serves, Boost also lists virtual models named "<model>
 Open WebUI applies that strategy; the plain model name is passed through untouched.
 
 Strategies (stdlib only, no dependencies):
+  think    switch on the model's native thinking mode (Gemma 4: "<|think|>" system turn; Qwen: "/think");
+           other models fall back to cot. Prefix it to combine: think-sc5, think-verify
   cot      reason step by step before the final answer
+  math     plugin: the model writes a Python program, a sandbox runs it, the model answers from its output
+  code     plugin: 5 candidate solutions (code3, code8 ... to choose) run against the request's own examples and
+           tests the model writes separately; the best supported one wins; failing examples go back for repair.
+           code-quick: answer with the first solution when it passes every test (2 calls), else as code
+  check    plugin: verifiable constraints in the request (length, commas, case, JSON...) are checked by code
+  auto     picks check / code / math / cot for each request
   sc<N>    self-consistency: N independent reasoned answers (temperature 0.7), majority vote on the final answer;
            for open-ended questions the model itself picks the answer most consistent with the others
   verify   draft -> the model checks the draft for errors -> final corrected answer
@@ -28,9 +36,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import boost_plugins as plugins  # noqa: E402
+
 LMS = os.environ.get("LMS_URL", "http://127.0.0.1:1234").rstrip("/")
 PORT = int(os.environ.get("BOOST_PORT", "1235"))
-STRATEGIES = [s.strip() for s in os.environ.get("BOOST_STRATEGIES", "cot,sc5,verify").split(",") if s.strip()]
+STRATEGIES = [s.strip() for s in os.environ.get("BOOST_STRATEGIES", "auto,math,code,check,cot,sc5,think").split(",") if s.strip()]
 PARALLEL = int(os.environ.get("BOOST_PARALLEL", "4"))
 TIMEOUT = 900
 
@@ -81,6 +92,25 @@ def final_of(text):
     return None
 
 
+def native_think(model, messages):
+    """Messages that switch on the model's own reasoning channel, or None if we do not know how."""
+    m = model.lower()
+    msgs = [dict(x) for x in messages]
+    if "gemma" in m:  # Gemma 4 chat template: thinking is on when the system turn starts with <|think|>
+        if msgs and msgs[0].get("role") == "system":
+            msgs[0]["content"] = "<|think|>\n" + msgs[0]["content"]
+        else:
+            msgs.insert(0, {"role": "system", "content": "<|think|>"})
+        return msgs
+    if "qwen" in m:  # Qwen3.x soft switch
+        for x in reversed(msgs):
+            if x.get("role") == "user":
+                x["content"] = f"{x['content']} /think"
+                break
+        return msgs
+    return None
+
+
 def with_system(messages, extra):
     msgs = [dict(m) for m in messages]
     if msgs and msgs[0].get("role") == "system":
@@ -92,7 +122,29 @@ def with_system(messages, extra):
 
 # ----------------------------------------------------------------------------------------------- strategies
 def run_strategy(strategy, body):
+    if strategy == "think" or strategy.startswith("think-"):
+        thought = native_think(body.get("model", ""), body["messages"])
+        rest = strategy[len("think-"):] if strategy.startswith("think-") else ""
+        if thought is None:  # unknown model: plain step-by-step reasoning instead
+            return run_strategy(rest or "cot", body)
+        body = {**body, "messages": thought, "max_tokens": max(int(body.get("max_tokens") or 0), 4096)}
+        if not rest:
+            return complete(body, body["messages"])
+        return run_strategy(rest, body)
     msgs = body["messages"]
+    if strategy == "auto":
+        last = msgs[-1]["content"] if msgs and msgs[-1].get("role") == "user" and isinstance(msgs[-1].get("content"), str) else ""
+        return run_strategy(plugins.route(last), body)
+    mc = re.fullmatch(r"code(\d*)(-quick)?", strategy)
+    if strategy in ("math", "check") or mc:
+        if strategy == "math":
+            text, us = plugins.plugin_math(complete, body, msgs, lambda b: complete(b, with_system(msgs, COT_SYSTEM)))
+        elif mc:  # code = 5 candidates; code3, code8 ... choose the number; -quick stops early when the first passes
+            k = max(1, min(16, int(mc.group(1)))) if mc.group(1) else plugins.CODE_K
+            text, us = plugins.plugin_code(complete, body, msgs, k=k, parallel=PARALLEL, quick=bool(mc.group(2)))
+        else:
+            text, us = plugins.plugin_check(complete, body, msgs)
+        return text, _sum(*us)
     if strategy == "cot":
         return complete(body, with_system(msgs, COT_SYSTEM))
     if strategy == "verify":
