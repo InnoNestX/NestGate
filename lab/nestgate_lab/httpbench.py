@@ -25,8 +25,9 @@ LETTERS = "ABCDEFGHIJ"
 
 
 class Client:
-    def __init__(self, url, model, max_tokens, workers, temperature=0.0):
+    def __init__(self, url, model, max_tokens, workers, temperature=0.0, ctx=8192):
         self.url, self.model, self.max_tokens, self.workers, self.temperature = url.rstrip("/"), model, max_tokens, workers, temperature
+        self.ctx = ctx  # model context window (tokens); a test needing a long answer derives its budget from it
         self.timeout = 1800  # seconds to wait for one answer (a full @code plugin run on a slow machine can take longer)
         self.reuse_path = ""  # the --reuse-trace file, read again after a timeout
         self.calls = 0       # answers received in the current test
@@ -590,8 +591,9 @@ def lcb_check(code, row, per_test=10):
 def t_lcb(c: Client, n):
     """LiveCodeBench (v6 additions, 2025-01..04): contest problems, AtCoder stdin/stdout and LeetCode functions."""
     rows = lcb_rows(n)
-    # 6144: the prompt (up to ~1.5k tokens) plus the answer must fit LM Studio's default 8192-token context
-    texts = c.many([lcb_ask(r) for r in rows], max(c.max_tokens, 6144))
+    # the prompt (up to ~1.5k tokens) plus the answer must fit the model's context window (--ctx),
+    # so derive the answer budget from it instead of hard-coding one sized for an 8192-token context
+    texts = c.many([lcb_ask(r) for r in rows], max(c.max_tokens, c.ctx - 2048))
     codes = []
     for t in texts:
         blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", visible(t), re.S)
@@ -619,6 +621,8 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--ctx", type=int, default=8192, help="model context window in tokens; a test needing a long "
+                    "answer (LiveCodeBench) sizes its budget to fill it, so raise this when you load a larger context")
     ap.add_argument("--reuse-trace", default="", help="@code plugin trace (BOOST_TRACE): questions it already answered "
                     "are not asked again; their chosen code is scored as is (to resume an interrupted plugin run)")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds to wait for one answer; a full @code plugin "
@@ -626,7 +630,7 @@ def main():
     a = ap.parse_args()
     out = Path(a.out)
     res = json.loads(out.read_text()) if out.exists() else {"model": a.model, "url": a.url}
-    c = Client(a.url, a.model, a.max_tokens, a.workers)
+    c = Client(a.url, a.model, a.max_tokens, a.workers, ctx=a.ctx)
     c.timeout, c.reuse_path = a.timeout, a.reuse_trace
     c.load_reuse()
     if a.reuse_trace:
@@ -643,6 +647,7 @@ def main():
         r["truncated"] = c.truncated
         r["answers"] = c.calls
         r["max_tokens"] = a.max_tokens
+        r["ctx"] = a.ctx
         res[t] = r
         out.write_text(json.dumps(res, indent=1, ensure_ascii=False))
         print(json.dumps({"test": t, "model": a.model, **{k: v for k, v in r.items() if k not in ("samples", "by_category", "items")}}, ensure_ascii=False), flush=True)
