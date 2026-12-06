@@ -159,7 +159,18 @@ def run_python(code: str, timeout: int = 15) -> tuple[bool, str]:
     return True, out.strip() or "(the program printed nothing)"
 
 
-THINK_RE = re.compile(r"<think>.*?</think>|<\|channel\>.*?<channel\|>", re.S)
+# Strip reasoning so it is not mistaken for the answer: non-harmony <think>...</think>
+# blocks, and Harmony's non-final channels (analysis / commentary) with their content,
+# leaving only the Harmony `final` channel's text.
+THINK_RE = re.compile(
+    r"<think>.*?</think>"
+    r"|<\|channel\|>(?:analysis|commentary)<\|message\|>.*?<\|end\|>"
+    r"|<\|start\|>\w*"
+    r"|<\|channel\|>\w*<\|message\|>"
+    r"|<\|channel\|>\w*"
+    r"|<\|(?:end|message|return|call|constrain)\|>",
+    re.S,
+)
 
 
 def visible(text: str) -> str:
@@ -954,7 +965,7 @@ def find_constraints(prompt: str) -> list[tuple[str, dict]]:
 
 
 def violations(text: str, cons) -> list[str]:
-    t = re.sub(r"<think>.*?</think>|<\|channel\>.*?<channel\|>", "", text, flags=re.S).strip()
+    t = THINK_RE.sub("", text or "").strip()
     low = t.lower()
     words = len(re.findall(r"\b\w+\b", t))
     out = []
