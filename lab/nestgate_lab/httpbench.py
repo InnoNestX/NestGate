@@ -298,7 +298,8 @@ def t_aime2025(c: Client, n):
     for t, r in zip(texts, rows):
         a = final_answer(t) or ""
         m = re.findall(r"-?\d+", a.replace(",", ""))
-        items[r["id"]] = int(bool(m) and int(m[-1]) == int(str(r["answer"]).strip()))
+        ref = re.findall(r"-?\d+", str(r["answer"]).replace(",", ""))
+        items[r["id"]] = int(bool(m) and bool(ref) and int(m[-1]) == int(ref[-1]))
     return {"aime2025": sum(items.values()) / len(items), "n": len(items), "items": items}
 
 
