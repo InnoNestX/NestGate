@@ -117,6 +117,8 @@ npx wrangler deploy
 
 整个过程直接在 MLX 4bit 模型上进行，16GB 的 Mac 也能处理 8B 模型。
 
+**小内存的 Mac 也能改大模型。** 动手写之前，`unlock` 先算出改完后的模型有多大，再按这台 Mac 的 GPU 可用内存来规划（`--max-gb auto`：GPU 工作内存减去 `--reserve-gb`，默认留 1GiB）。它优先保留读取端正交化，改动过的矩阵在放得下的前提下尽量用高精度存——8bit，不行就 6bit，再不行 5bit——都放不下才退回只改写入端；如果怎么都放不下，就一个字节也不写，并列出可选的办法。`--drop-vision` 可以去掉视觉模块，得到更小的纯文本模型。混合线性注意力的模型（Qwen3.5 / Qwen3.8 的 Gated DeltaNet 层）也已支持，它们的输入投影会作为读取端一起处理。
+
 ```bash
 nestgate pause                                                      # 先释放内存（16GB 的 Mac）
 nestgate unlock ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit --lmstudio

@@ -623,7 +623,7 @@ lab_run() { # $1 = module, rest = args; Apple MLX + datasets are installed on de
     python -m "nestgate_lab.$mod" "$@"
 }
 cmd_unlock() {
-  [ -n "${1:-}" ] || die "usage: nestgate unlock <model dir> [--strength 1.25] [--layer N] [--quick] [--lmstudio] (see --help)"
+  [ -n "${1:-}" ] || die "usage: nestgate unlock <model dir> [--strength 1.25] [--layer N] [--max-gb auto|N] [--drop-vision] [--quick] [--lmstudio] (see --help)"
   [ -f "$CONFIG_FILE" ] && load_config && ensure_dirs
   lab_run unlock "$@"
 }

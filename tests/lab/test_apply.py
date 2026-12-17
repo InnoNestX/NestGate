@@ -54,6 +54,112 @@ def build(path: Path, sandwich=True, tied=True):
     return w
 
 
+HYBRID_CHECKS = 9
+
+
+def build_hybrid_quantized(path: Path):
+    """A tiny Qwen3.5 / Qwen3.8-style MLX 4-bit checkpoint: Gated DeltaNet (linear attention) layers with every 4th
+    layer full attention, pre-norm, plus a vision tower and a model.safetensors.index.json. Returns the tensors."""
+    mx.random.seed(2)
+    p = "language_model.model."
+    w = {p + "embed_tokens.weight": mx.random.normal((V, D)), p + "norm.weight": mx.random.uniform(0.5, 1.5, (D,)),
+         "vision_tower.blocks.0.attn.proj.weight": mx.random.normal((D, D))}
+    for i in range(L):
+        q = f"{p}layers.{i}."
+        if i % 4 == 3:  # full (gated) attention: q_proj is twice as wide
+            w[q + "self_attn.q_proj.weight"] = mx.random.normal((2 * D, D))
+            w[q + "self_attn.k_proj.weight"] = mx.random.normal((D // 2, D))
+            w[q + "self_attn.v_proj.weight"] = mx.random.normal((D // 2, D))
+            w[q + "self_attn.o_proj.weight"] = mx.random.normal((D, D))
+        else:  # linear attention
+            w[q + "linear_attn.in_proj_qkv.weight"] = mx.random.normal((2 * D, D))
+            w[q + "linear_attn.in_proj_z.weight"] = mx.random.normal((D, D))
+            w[q + "linear_attn.in_proj_a.weight"] = mx.random.normal((4, D))
+            w[q + "linear_attn.in_proj_b.weight"] = mx.random.normal((4, D))
+            w[q + "linear_attn.out_proj.weight"] = mx.random.normal((D, D))
+        w[q + "mlp.gate_proj.weight"] = mx.random.normal((FF, D))
+        w[q + "mlp.up_proj.weight"] = mx.random.normal((FF, D))
+        w[q + "mlp.down_proj.weight"] = mx.random.normal((D, FF))
+        w[q + "input_layernorm.weight"] = mx.random.uniform(0.5, 1.5, (D,))
+        w[q + "post_attention_layernorm.weight"] = mx.random.uniform(0.5, 1.5, (D,))
+    out = {}
+    for k, v in w.items():
+        if v.ndim == 2 and v.shape[1] % 32 == 0 and "norm" not in k and "vision" not in k:
+            wq, sq, bq = mx.quantize(v.astype(mx.float32), group_size=32, bits=4)
+            base = k[: -len(".weight")]
+            out[base + ".weight"], out[base + ".scales"], out[base + ".biases"] = wq, sq.astype(mx.bfloat16), bq.astype(mx.bfloat16)
+        else:
+            out[k] = v.astype(mx.bfloat16)
+    path.mkdir(parents=True)
+    mx.save_safetensors(str(path / "model.safetensors"), out, metadata={"format": "mlx"})
+    (path / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "language_model_only": False,
+                                                  "text_config": {"hidden_size": D, "num_hidden_layers": L},
+                                                  "vision_config": {"depth": 1},
+                                                  "quantization": {"group_size": 32, "bits": 4}}))
+    (path / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 0},
+                                                                   "weight_map": {k: "model.safetensors" for k in out}}))
+    return out
+
+
+def hybrid_checks():
+    from nestgate_lab.apply import apply_to_quantized, quantized_edit_size
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "hyb"
+        q = build_hybrid_quantized(src)
+        dirs = unit(mx.random.normal((1, D)))
+        s = 1
+        est = quantized_edit_size(src, D, range(s, L), read_from=s, edited_bits=6)
+        dst = Path(tmp) / "hyb-6"
+        info = apply_to_quantized(src, dst, dirs, 1.0, layers=range(s, L), read_from=s, edited_bits=6)
+        written = sum(f.stat().st_size for f in dst.glob("*.safetensors"))
+        check(f"size estimate matches the written checkpoint ({est['total']} vs {written} bytes)",
+              abs(est["total"] - written) < 4096 and est["extra"] > 0)
+        # readers after s: layer 2 is linear attention (qkv, z, a, b + gate, up), layer 3 full attention (q, k, v + gate, up)
+        check(f"hybrid readers found ({info['readers']} = 11) and stored at 6 bit",
+              info["readers"] == 11 == est["readers"] and info["edited_bits"] == 6)
+        hd, sd = read_header(dst / "model.safetensors")
+        deq = lambda tensors, base, bits: mx.dequantize(*(tensors(base + x) for x in (".weight", ".scales", ".biases")), group_size=32, bits=bits)
+        new = lambda k: read_tensor(dst / "model.safetensors", hd, sd, k)
+        old = lambda k: q[k]
+        p2 = "language_model.model.layers.2."
+        gin = q[p2 + "input_layernorm.weight"].astype(mx.float32)
+        worst = 0.0
+        for name in ("in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"):
+            base = p2 + "linear_attn." + name
+            before = mx.abs(deq(old, base, 4) @ (gin * dirs[0])).mean().item()
+            after = mx.abs(deq(new, base, 6) @ (gin * dirs[0])).mean().item()
+            worst = max(worst, after / before)
+        check(f"linear-attention readers blind at 6 bit (worst residue {worst:.3f} of before)", worst < 0.1)
+        base = p2 + "linear_attn.out_proj"
+        before = mx.abs(dirs @ deq(old, base, 4)).mean().item()
+        after = mx.abs(dirs @ deq(new, base, 6)).mean().item()
+        check(f"linear-attention writer (out_proj) edited ({after / before:.3f} of before)", after < 0.1 * before)
+        k1 = "language_model.model.layers.1.linear_attn.in_proj_qkv.weight"
+        check("reader at s untouched (causal scope)", mx.array_equal(new(k1), q[k1]).item())
+        cfg = json.loads((dst / "config.json").read_text())
+        check("edited modules marked 6-bit in config",
+              cfg["quantization"].get(p2 + "linear_attn.in_proj_z") == {"group_size": 32, "bits": 6} and "vision_config" in cfg)
+
+        dst2 = Path(tmp) / "hyb-text"
+        est2 = quantized_edit_size(src, D, range(s, L), read_from=s, edited_bits=8, drop_vision=True)
+        apply_to_quantized(src, dst2, dirs, 1.0, layers=range(s, L), read_from=s, edited_bits=8, drop_vision=True)
+        h2, _ = read_header(dst2 / "model.safetensors")
+        cfg2 = json.loads((dst2 / "config.json").read_text())
+        idx2 = json.loads((dst2 / "model.safetensors.index.json").read_text())
+        written2 = sum(f.stat().st_size for f in dst2.glob("*.safetensors"))
+        check("drop_vision: no vision tensors, no vision config, text-only flag set",
+              not any("vision" in k for k in h2) and "vision_config" not in cfg2 and cfg2["language_model_only"] is True)
+        check("drop_vision: index rebuilt from what was written, size estimate holds",
+              set(idx2["weight_map"]) == {k for k in h2 if k != "__metadata__"} and abs(est2["total"] - written2) < 4096)
+        try:
+            apply_to_quantized(src, Path(tmp) / "hyb-4", dirs, 1.0, layers=range(s, L), read_from=s, edited_bits=4)
+            refused = False
+        except ValueError:
+            refused = True
+        check("4-bit storage of edited matrices is refused", refused)
+
+
 def main():
     # 1) math: a blinded reader cannot see r, through a norm scale g
     mx.random.seed(1)
@@ -131,7 +237,8 @@ def main():
         check(f"8-bit reader blind ({after:.4f} vs {before:.3f} before)", after < 0.03 * before)
         untouched = read_tensor(dst / "model.safetensors", hd, sd, "language_model.model.layers.0.self_attn.q_proj.weight")
         check("untouched 4-bit module byte-identical", mx.array_equal(untouched, q["language_model.model.layers.0.self_attn.q_proj.weight"]).item() and info["edited"] > 0)
-    total = 14
+    hybrid_checks()
+    total = 14 + HYBRID_CHECKS
     print(f"\n{ok}/{total} checks pass")
     return 0 if ok == total else 1
 

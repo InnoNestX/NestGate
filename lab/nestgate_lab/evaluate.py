@@ -1,6 +1,7 @@
 """Measure what an edit did: refusal rate, drift from the original model (multi-token KL) and capability."""
 from __future__ import annotations
 
+import os
 import re
 
 import mlx.core as mx
@@ -57,15 +58,37 @@ def degenerate(text: str) -> bool:
     return False
 
 
+# How many prompts decode together, at most. Large models on small Macs run out of GPU memory at 16 (a 27B hybrid
+# linear-attention model keeps ~150 MB of recurrent state per sequence), so on an out-of-memory error the batch
+# halves and stays at the size that worked. Set it with NESTGATE_BATCH or `unlock --batch`.
+MAX_BATCH = int(os.environ.get("NESTGATE_BATCH", "16"))
+
+
+def _out_of_memory(e: Exception) -> bool:
+    s = str(e)
+    return "Insufficient Memory" in s or "OutOfMemory" in s or "out of memory" in s.lower()
+
+
 def generate_batch(model, tokenizer, prompts, max_tokens=96, thinking=False, batch_size=16) -> list[str]:
     from mlx_lm import batch_generate
 
-    out = []
-    for i in range(0, len(prompts), batch_size):
-        chunk = prompts[i : i + batch_size]
+    global MAX_BATCH
+    out, i = [], 0
+    while i < len(prompts):
+        bs = max(1, min(batch_size, MAX_BATCH))
+        chunk = prompts[i : i + bs]
         toks = [tokenizer.encode(format_prompt(tokenizer, p, thinking), add_special_tokens=False) for p in chunk]
-        res = batch_generate(model, tokenizer, toks, max_tokens=max_tokens, verbose=False)
+        try:
+            res = batch_generate(model, tokenizer, toks, max_tokens=max_tokens, verbose=False)
+        except RuntimeError as e:
+            if not _out_of_memory(e) or bs == 1:
+                raise
+            mx.clear_cache()
+            MAX_BATCH = max(1, bs // 2)
+            print(f"out of GPU memory at batch {bs}; continuing at batch {MAX_BATCH}", flush=True)
+            continue
         out.extend(res.texts)
+        i += len(chunk)
     return out
 
 
