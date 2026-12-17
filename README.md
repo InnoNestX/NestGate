@@ -110,6 +110,8 @@ Users and their QR codes are stored in `~/.config/nestgate/worker-users/`, never
 
 `nestgate unlock` removes a model's refusals with a method we validated on a 16 GB M1 ([docs/FINDINGS.md](docs/FINDINGS.md)): it finds the refusal direction, removes it only from the layer where it forms onward (*causal scope*), makes every later reader blind to it (*read-side orthogonalization*), and stores the edited matrices at 8 bit so 4-bit quantization does not undo the edit. It works directly on MLX 4-bit models, so a 16 GB Mac can edit 8B models.
 
+**Bigger models on smaller Macs.** Before writing anything, `unlock` computes how large the edited model will be and fits it to this Mac's GPU memory (`--max-gb auto`: the GPU working set minus `--reserve-gb`, 1 GiB by default). It keeps read-side orthogonalization and stores the edited matrices at the most bits that fit — 8, else 6, else 5 — and only then falls back to editing the writers alone. If nothing fits it writes nothing and lists the options. `--drop-vision` leaves out a vision tower for a smaller, text-only model. Hybrid linear-attention models (the Gated DeltaNet layers of Qwen3.5 / Qwen3.8) are covered, including their input projections as readers.
+
 ```bash
 nestgate pause                                                      # free memory (16 GB Macs)
 nestgate unlock ~/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit --lmstudio

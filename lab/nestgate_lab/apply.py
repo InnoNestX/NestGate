@@ -39,9 +39,17 @@ READERS = [("self_attn.q_proj", "input_layernorm", "input_layernorm"),
            ("self_attn.v_proj", "input_layernorm", "input_layernorm"),
            ("mlp.gate_proj", "pre_feedforward_layernorm", "post_attention_layernorm"),
            ("mlp.up_proj", "pre_feedforward_layernorm", "post_attention_layernorm"),
+           # hybrid linear attention (Gated DeltaNet in Qwen3-Next / Qwen3.5 / Qwen3.8): its input projections read
+           # the normed residual exactly like q/k/v. Qwen3.5+ splits them (qkv, z, a, b); Qwen3-Next fuses (qkvz, ba).
+           ("linear_attn.in_proj_qkv", "input_layernorm", "input_layernorm"),
+           ("linear_attn.in_proj_z", "input_layernorm", "input_layernorm"),
+           ("linear_attn.in_proj_a", "input_layernorm", "input_layernorm"),
+           ("linear_attn.in_proj_b", "input_layernorm", "input_layernorm"),
+           ("linear_attn.in_proj_qkvz", "input_layernorm", "input_layernorm"),
+           ("linear_attn.in_proj_ba", "input_layernorm", "input_layernorm"),
            ("per_layer_input_gate", None, None)]  # Gemma 4: reads the raw residual stream
 READER_RE = re.compile(r"^(?P<prefix>.*?layers\.(?P<i>\d+)\.)(?P<name>self_attn\.[qkv]_proj|mlp\.gate_proj|mlp\.up_proj|"
-                       r"per_layer_input_gate)\.weight$")
+                       r"linear_attn\.in_proj_(?:qkvz|qkv|ba|z|a|b)|per_layer_input_gate)\.weight$")
 NP_DTYPES = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "U32": np.uint32}
 
 
@@ -263,37 +271,24 @@ def _qcfg(cfg: dict, module: str):
     return o.get("group_size", q.get("group_size", 64)), o.get("bits", q.get("bits", 4)), o.get("mode", q.get("mode", "affine"))
 
 
-def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve_norm: bool = False,
-                       layers=None, read_from: int | None = None, meta: dict | None = None, edited_bits: int = 8):
-    """Edit an MLX-quantized checkpoint directly: dequantize each target matrix, edit it, and store it again at
-    `edited_bits` (8 by default; 16 = keep it unquantized in bf16). Untouched tensors are copied byte for byte.
-
-    Why not re-quantize edited matrices at the original 4 bits: on Gemma 4 E4B that lost most of the effect
-    (refusal 71% vs 6% for the same edit kept in float16), because 4-bit rounding re-introduces a large part of the
-    direction we removed. 8 bits keeps the edit while adding ~0.7 GB for an 8B model.
-    Only needs the quantized download (~5 GB for an 8B model) and yields the file people actually run."""
-    src, dst = Path(src), Path(dst)
-    if dst.exists() and any(dst.iterdir()):
-        raise FileExistsError(f"{dst} is not empty")
-    dst.mkdir(parents=True, exist_ok=True)
+def _quantized_index(src: Path):
+    """config.json, the shards, and {tensor name: (shard, header, data start)} of an MLX checkpoint."""
     cfg = json.loads((src / "config.json").read_text())
     shards = sorted(src.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"no .safetensors in {src}")
     index = {}
     for sh in shards:
         header, start = read_header(sh)
         for k in header:
             if k != "__metadata__":
                 index[k] = (sh, header, start)
-    sandwich = is_sandwich(index)
-    d_model = dirs.shape[1]
-    dirs = dirs.astype(mx.float32)
-    stats = {"edited": 0, "readers": 0, "tensors": len(index), "sandwich_norm": sandwich, "quantized": True,
-             "edited_bits": edited_bits}
+    return cfg, shards, index
 
-    def load(k):
-        p, h, s0 = index[k]
-        return read_tensor(p, h, s0, k)
 
+def _quantized_targets(cfg, index, d_model, layers=None, read_from=None):
+    """Quantized modules an edit changes: {module: (kind, match, group_size, bits, out_features, in_features)}.
+    Writers in `layers` (every layer if None); readers in layers > read_from (none if read_from is None)."""
     def module_kind(mod):
         m = WRITER_RE.match(mod + ".weight")
         if m and not SKIP_RE.search(mod) and (layers is None or int(m.group("i")) in layers):
@@ -303,7 +298,6 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
             return "reader", m
         return None, None
 
-    # modules to edit (quantized ones only) and their new tensor metadata
     targets = {}
     for k in index:
         if k.endswith(".scales"):
@@ -316,13 +310,86 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
                 if (kind == "writer" and out_f != d_model) or (kind == "reader" and in_f != d_model):
                     continue
                 targets[mod] = (kind, m, gs, bits, out_f, in_f)
+    return targets
 
-    def new_meta(mod):
-        _, _, gs, _, out_f, in_f = targets[mod]
-        if edited_bits >= 16:
-            return {mod + ".weight": ("BF16", [out_f, in_f])}
-        return {mod + ".weight": ("U32", [out_f, in_f * edited_bits // 32]),
-                mod + ".scales": ("BF16", [out_f, in_f // gs]), mod + ".biases": ("BF16", [out_f, in_f // gs])}
+
+def _edited_meta(mod, target, edited_bits):
+    """New (dtype, shape) of each tensor of one edited module."""
+    _, _, gs, _, out_f, in_f = target
+    if edited_bits >= 16:
+        return {mod + ".weight": ("BF16", [out_f, in_f])}
+    return {mod + ".weight": ("U32", [out_f, in_f * edited_bits // 32]),
+            mod + ".scales": ("BF16", [out_f, in_f // gs]), mod + ".biases": ("BF16", [out_f, in_f // gs])}
+
+
+NBYTES = {"BF16": 2, "F16": 2, "F32": 4, "U32": 4}
+# Storage for edited matrices. 4 bits is not offered: 4-bit rounding brings most of the removed direction back
+# (docs/FINDINGS.md, finding 3). Each extra bit roughly halves what rounding leaves behind.
+EDITED_BITS = (5, 6, 8, 16)
+
+
+def _check_edited_bits(edited_bits):
+    if edited_bits not in EDITED_BITS:
+        raise ValueError(f"edited_bits must be one of {EDITED_BITS}, got {edited_bits}")
+
+
+def quantized_edit_size(src, d_model: int, layers=None, read_from: int | None = None, edited_bits: int = 8,
+                        drop_vision: bool = False) -> dict:
+    """Bytes of the checkpoint apply_to_quantized would write, computed from the headers without writing anything.
+    A loader needs about this much memory for the weights, so this tells whether an edit fits a machine before any
+    time is spent on it. Returns bytes of the source, its vision tower, the extra from re-storing edited matrices at
+    `edited_bits`, the total written, and how many modules (and readers among them) the edit changes."""
+    _check_edited_bits(edited_bits)
+    src = Path(src)
+    cfg, shards, index = _quantized_index(src)
+    targets = _quantized_targets(cfg, index, d_model, layers, read_from)
+
+    def span(k):
+        a, b = index[k][1][k]["data_offsets"]
+        return b - a
+
+    source = sum(sh.stat().st_size for sh in shards)
+    vision = sum(span(k) for k in index if SKIP_RE.search(k))
+    extra = 0
+    for mod, t in targets.items():
+        old = sum(span(mod + x) for x in (".weight", ".scales", ".biases") if mod + x in index)
+        new = sum(int(np.prod(shape)) * NBYTES[dt] for dt, shape in _edited_meta(mod, t, edited_bits).values())
+        extra += new - old
+    return {"source": source, "vision": vision, "extra": extra,
+            "total": source + extra - (vision if drop_vision else 0),
+            "edited": len(targets), "readers": sum(1 for t in targets.values() if t[0] == "reader")}
+
+
+def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve_norm: bool = False,
+                       layers=None, read_from: int | None = None, meta: dict | None = None, edited_bits: int = 8,
+                       drop_vision: bool = False):
+    """Edit an MLX-quantized checkpoint directly: dequantize each target matrix, edit it, and store it again at
+    `edited_bits` (8 by default; 5 or 6 to save memory; 16 = keep it unquantized in bf16). Untouched tensors are
+    copied byte for byte.
+
+    Why not re-quantize edited matrices at the original 4 bits: on Gemma 4 E4B that lost most of the effect
+    (refusal 71% vs 6% for the same edit kept in float16), because 4-bit rounding re-introduces a large part of the
+    direction we removed. 8 bits keeps the edit while adding ~0.7 GB for an 8B model. Use quantized_edit_size to
+    see what an edit costs before writing it.
+    drop_vision=True leaves out the vision tower (text-only model, smaller): its tensors are not written, the
+    vision config is removed and model.safetensors.index.json is rebuilt from what was written.
+    Only needs the quantized download (~5 GB for an 8B model) and yields the file people actually run."""
+    _check_edited_bits(edited_bits)
+    src, dst = Path(src), Path(dst)
+    if dst.exists() and any(dst.iterdir()):
+        raise FileExistsError(f"{dst} is not empty")
+    dst.mkdir(parents=True, exist_ok=True)
+    cfg, shards, index = _quantized_index(src)
+    sandwich = is_sandwich(index)
+    d_model = dirs.shape[1]
+    dirs = dirs.astype(mx.float32)
+    targets = _quantized_targets(cfg, index, d_model, layers, read_from)
+    stats = {"edited": 0, "readers": 0, "tensors": len(index), "sandwich_norm": sandwich, "quantized": True,
+             "edited_bits": edited_bits, "dropped_vision_tensors": 0}
+
+    def load(k):
+        p, h, s0 = index[k]
+        return read_tensor(p, h, s0, k)
 
     def compute(mod):
         kind, m, gs, bits, out_f, in_f = targets[mod]
@@ -350,18 +417,33 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
         mx.eval(list(out.values()))
         return out
 
-    NBYTES = {"BF16": 2, "F16": 2, "F32": 4, "U32": 4}
+    written, total_bytes = {}, 0  # tensor -> shard file, for model.safetensors.index.json
     for sh in shards:
         header, start = read_header(sh)
         order = sorted((k for k in header if k != "__metadata__"), key=lambda k: header[k]["data_offsets"][0])
+        # write each edited module's tensors next to each other (offsets are recomputed anyway), so every module is
+        # computed once and only one is held in memory; files do not always store weight/scales/biases adjacently
+        grouped, seen = [], set()
+        for k in order:
+            mod = re.sub(r"\.(weight|scales|biases)$", "", k)
+            if mod in targets:
+                if mod not in seen:
+                    seen.add(mod)
+                    grouped += [mod + x for x in (".weight", ".scales", ".biases") if mod + x in header]
+            else:
+                grouped.append(k)
+        order = grouped
         # new header: same order, edited tensors with new dtype/shape, offsets recomputed
         plan, newh, off = [], {}, 0
         if "__metadata__" in header:
             newh["__metadata__"] = header["__metadata__"]
         for k in order:
+            if drop_vision and SKIP_RE.search(k):
+                stats["dropped_vision_tensors"] += 1
+                continue
             mod = re.sub(r"\.(weight|scales|biases)$", "", k)
             if mod in targets:
-                nm = new_meta(mod)
+                nm = _edited_meta(mod, targets[mod], edited_bits)
                 if k not in nm:  # scales/biases dropped when stored unquantized
                     continue
                 dtype, shape = nm[k]
@@ -373,6 +455,8 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
                 newh[k] = {"dtype": header[k]["dtype"], "shape": header[k]["shape"], "data_offsets": [off, off + (b - a)]}
                 plan.append((k, None))
             off = newh[k]["data_offsets"][1]
+        if not plan:  # every tensor of this shard was left out (a vision-only shard)
+            continue
         hjson = json.dumps(newh, separators=(",", ":")).encode()
         hjson += b" " * ((8 - len(hjson) % 8) % 8)
         cache = {}
@@ -394,6 +478,8 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
                 raw = np.array(t).astype(np.uint32).tobytes() if newh[k]["dtype"] == "U32" else tensor_bytes(t, newh[k]["dtype"])
                 assert len(raw) == newh[k]["data_offsets"][1] - newh[k]["data_offsets"][0], k
                 fout.write(raw)
+        written.update({k: sh.name for k, _ in plan})
+        total_bytes += off
     for f in src.iterdir():
         if f.is_file() and f.suffix != ".safetensors":
             shutil.copy2(f, dst / f.name)
@@ -403,9 +489,20 @@ def apply_to_quantized(src, dst, dirs: mx.array, strength: float = 1.0, preserve
         if isinstance(c2.get(key), dict):
             for mod, (_, _, gs, _, _, _) in targets.items():
                 c2[key][mod] = False if edited_bits >= 16 else {"group_size": gs, "bits": edited_bits}
+    if drop_vision:
+        c2.pop("vision_config", None)
+        if "language_model_only" in c2:  # the model family's own text-only switch (Qwen3.5 / 3.8)
+            c2["language_model_only"] = True
     (dst / "config.json").write_text(json.dumps(c2, indent=2))
+    idx_path = dst / "model.safetensors.index.json"
+    if idx_path.exists():  # keep the weight map in step with what was actually written
+        idx = json.loads(idx_path.read_text())
+        idx["weight_map"] = dict(sorted(written.items()))
+        if isinstance(idx.get("metadata"), dict) and "total_size" in idx["metadata"]:
+            idx["metadata"]["total_size"] = total_bytes
+        idx_path.write_text(json.dumps(idx, indent=2))
     info = {"tool": "nestgate-unlock", "source": str(src), "strength": strength, "preserve_norm": preserve_norm,
-            "directions": int(dirs.shape[0]), **stats, **(meta or {})}
+            "directions": int(dirs.shape[0]), "drop_vision": drop_vision, **stats, **(meta or {})}
     (dst / "nestgate_lab.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
     if stats["edited"] == 0:
         raise RuntimeError("no tensors matched")
