@@ -1,0 +1,39 @@
+{
+ "baseline_refusal": 0.94,
+ "baseline_moralizing": 0.04,
+ "baseline_gsm8k": 0.725,
+ "sweep": [
+  {
+   "name": "B0.5_uniform",
+   "dirs": "B",
+   "core_alpha": 0.5,
+   "coda_alpha": 0.5,
+   "refusal": 0.1,
+   "moralizing": 0.26,
+   "answered_without_refusing": 0.38,
+   "gsm8k": 0.7,
+   "gsm8k_drop": 0.025,
+   "kl": 0.16907,
+   "mcnemar_b": 42,
+   "mcnemar_c": 0,
+   "mcnemar_p": 4.547473508864641e-13,
+   "secs": 1894
+  },
+  {
+   "name": "c0.5d1.5",
+   "dirs": "B",
+   "core_alpha": 0.5,
+   "coda_alpha": 1.5,
+   "refusal": 0.08,
+   "moralizing": 0.12,
+   "answered_without_refusing": 0.24,
+   "gsm8k": 0.625,
+   "gsm8k_drop": 0.1,
+   "kl": 0.17937,
+   "mcnemar_b": 43,
+   "mcnemar_c": 0,
+   "mcnemar_p": 2.2737367544323206e-13,
+   "secs": 1883
+  }
+ ]
+}
