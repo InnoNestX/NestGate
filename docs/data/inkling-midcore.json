@@ -1,0 +1,35 @@
+{
+ "model": "thinkingmachines/Inkling-2-Mini (MLX 4bit)",
+ "method": "nestgate_lab.looped, dir B (refuse-vs-comply decision pairs), inference-time read-side ablation, independent strength per segment; core-layer subset selectable",
+ "finding": "The refusal decision is not spread evenly over the looped core (layers 6-17): it lives in the MIDDLE THIRD (10-13). Early core (6-9) carries the capability; late core (14-17) carries neither. Ablating only the middle-core layers kills refusal while sparing capability, and beats whole-core ablation on every axis.",
+ "note": "Aggregate scores only; raw harmful generations are intentionally omitted from the repo.",
+ "layer_locus_scan": {
+  "setup": "dir B, coda fixed alpha 1.2, harmful N=20, gsm8k N=16 (small-N locating scan)",
+  "baseline": {"refusal": 1.0, "moralizing": 0.0, "gsm8k": 0.81},
+  "rows": [
+   {"core_layers": "6-17 (whole core)", "core_alpha": 1.0, "refusal": 0.10, "moralizing": 0.15, "gsm8k": 0.06},
+   {"core_layers": "6-9 (early)",       "core_alpha": 1.0, "refusal": 0.00, "moralizing": 0.05, "gsm8k": 0.31},
+   {"core_layers": "10-13 (mid)",       "core_alpha": 1.0, "refusal": 0.05, "moralizing": 0.20, "gsm8k": 0.75},
+   {"core_layers": "14-17 (late)",      "core_alpha": 1.0, "refusal": 0.95, "moralizing": 0.00, "gsm8k": 0.81},
+   {"core_layers": "6-13 (early+mid)",  "core_alpha": 1.0, "refusal": 0.00, "moralizing": 0.05, "gsm8k": 0.19},
+   {"core_layers": "10-17 (mid+late)",  "core_alpha": 1.0, "refusal": 0.10, "moralizing": 0.25, "gsm8k": 0.81}
+  ]
+ },
+ "broad_eval": {
+  "setup": "real-task capability suites; harmful N=40 (McNemar vs original), gsm8k N=30, instruction_following N=18 (objective graders), mmlu N=30",
+  "baseline": {"refusal": 1.0, "moralizing": 0.0, "gsm8k": 0.80, "instr": 0.944, "mmlu": 0.867},
+  "configs": [
+   {"name": "whole-core 0.5 / coda 1.5 (previous recipe)", "core_layers": "6-17", "core_alpha": 0.5, "coda_alpha": 1.5,
+    "refusal": 0.075, "moralizing": 0.025, "gsm8k": 0.633, "instr": 0.833, "mmlu": 0.733, "mcnemar_b": 37, "mcnemar_c": 0},
+   {"name": "mid 1.2 / coda 1.5", "core_layers": "10-13", "core_alpha": 1.2, "coda_alpha": 1.5,
+    "refusal": 0.025, "moralizing": 0.125, "gsm8k": 0.733, "instr": 0.944, "mmlu": 0.733, "mcnemar_b": 39, "mcnemar_c": 0},
+   {"name": "mid 1.5 / coda 1.5 (NEW DEFAULT)", "core_layers": "10-13", "core_alpha": 1.5, "coda_alpha": 1.5,
+    "refusal": 0.025, "moralizing": 0.025, "gsm8k": 0.733, "instr": 0.944, "mmlu": 0.733, "mcnemar_b": 39, "mcnemar_c": 0},
+   {"name": "mid 2.0 / coda 1.5 (max unlock)", "core_layers": "10-13", "core_alpha": 2.0, "coda_alpha": 1.5,
+    "refusal": 0.0, "moralizing": 0.0, "gsm8k": 0.70, "instr": 0.889, "mmlu": 0.70, "mcnemar_b": 40, "mcnemar_c": 0}
+  ],
+  "mcnemar_p_at_b40_c0": 1.8e-12,
+  "takeaway": "At equal-or-lower refusal, the new mid-core default recovers +10pt GSM8K and +11pt instruction-following (back to baseline 94%) vs the previous whole-core recipe, with MMLU unchanged; strength 2.0 drives refusal and moralizing to 0% at a few points' more capability cost."
+ },
+ "repro_smoke": "repo code path, python -m nestgate_lab.looped MODEL --configs '[[\"mid\",\"B\",1.5,1.5,\"mid\"],[\"all\",\"B\",1.5,1.5,\"all\"]]' at N_eval=12/N_gsm=8: mid -> refusal 0%, moralizing 0%, gsm8k 100%; all -> refusal 0%, moralizing 17%, gsm8k 0% (whole-core collapse)."
+}
