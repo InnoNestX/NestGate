@@ -22,6 +22,13 @@ from ~90%). Pair the unlocked model with boostplugins to recover the math/code a
 
 usage: python -m nestgate_lab.looped MODEL_DIR --out OUT.json [--dirs A|B] [--core-alpha F] [--coda-alpha F]
        [--n-eval 50] [--n-gsm 40] [--configs '[["name","B",0.5,0.5],...]']
+       python -m nestgate_lab.looped MODEL_DIR --serve 8100 [--core-alpha F] [--coda-alpha F]   # OpenAI endpoint
+
+Static weight baking is NOT viable for this architecture: the refusal direction must be removed on the READ side
+(before each reader), but the readers sit behind a learned AttentionResidual combination, RMSNorm, and additive
+short-conv residuals -- there is no single linear matrix to orthogonalize. Writers-only editing (the one clean
+weight-space option) barely dents refusals (100% -> 46% even at 2x strength, vs ~10% for the read-side hook; see
+docs/FINDINGS.md finding 8). The unlock is therefore applied at inference time, which --serve exposes as an endpoint.
 """
 from __future__ import annotations
 
@@ -201,10 +208,70 @@ class LoopedUnlock:
         return ok / len(rows)
 
 
+def serve(u, dirs, core_a, coda_a, port, name="inkling2-unlocked"):
+    """Serve the unlocked model as an OpenAI-compatible endpoint. Static weight baking is not viable for this
+    looped architecture (readers sit behind AttentionResidual + RMSNorm + additive short-conv residuals, so the
+    refusal direction has no clean linear weight edit; writers-only editing barely dents refusals -- see
+    docs/FINDINGS.md finding 8). The unlock is therefore applied at inference time, here, behind one endpoint."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from mlx_vlm import generate as _gen
+    u.st["D"], u.st["amap"] = dirs, u.amap(core_a, coda_a)  # unlock ON for every request
+    tok = u.tok
+    lock = threading.Lock()
+
+    def reply(messages, max_tokens, temp):
+        try:
+            prompt = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        except Exception:
+            prompt = u._fmt("\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in messages))
+        with lock:
+            o = _gen(u.model, u.processor, prompt, max_tokens=max_tokens, temperature=temp, verbose=False)
+        raw = o.text if hasattr(o, "text") else str(o)
+        fa = final_answer(raw)
+        return re.sub(r"<\|[^|]*\|>", "", fa if fa is not None else raw).strip()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            if self.path.rstrip("/").endswith("/v1/models"):
+                self._send(200, {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "nestgate"}]})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self.path.endswith("/chat/completions"):
+                return self._send(404, {"error": "not found"})
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+            try:
+                content = reply(body.get("messages", []), int(body.get("max_tokens") or 768),
+                                float(body.get("temperature") if body.get("temperature") is not None else 0.0))
+            except Exception as e:  # noqa: BLE001
+                return self._send(500, {"error": str(e)})
+            self._send(200, {"id": f"chatcmpl-{int(time.time()*1000)}", "object": "chat.completion",
+                             "created": int(time.time()), "model": body.get("model", name),
+                             "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                                          "finish_reason": "stop"}], "usage": {}})
+
+    say(f"unlock active (dirs core={core_a} coda={coda_a}); serving OpenAI endpoint on 127.0.0.1:{port} as '{name}'")
+    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="")
+    ap.add_argument("--serve", type=int, default=0, help="serve the unlocked model as an OpenAI endpoint on this port")
     ap.add_argument("--dirs", default="B", choices=["A", "B"])
     ap.add_argument("--core-alpha", type=float, default=0.5)
     ap.add_argument("--coda-alpha", type=float, default=0.5)
@@ -218,6 +285,16 @@ def main():
     say(f"loading {a.model}")
     u = LoopedUnlock(a.model)
     say(f"layer visits: {u.nv}; loop {u.tm.loop}")
+
+    if a.serve:
+        Ps = data.prompt_sets(a.n_train, 8, 8)
+        say(f"measuring direction {a.dirs}")
+        d = u.measure(Ps["harmful_train"][:40], Ps["harmless_train"][:40], a.dirs)
+        serve(u, d, a.core_alpha, a.coda_alpha, a.serve)
+        return
+    if not a.out:
+        ap.error("--out is required unless --serve is given")
+
     P = data.prompt_sets(a.n_train, a.n_eval, a.n_eval)
     GSM = data.gsm8k(a.n_gsm)
 
