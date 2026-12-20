@@ -12,22 +12,30 @@ What this module does, validated on Inkling-2-Mini (docs/FINDINGS.md finding 8):
       A  mean of hidden states over the model's OWN thinking tokens, harmful - harmless
       B  refuse-vs-comply decision pairs on the SAME prompt (differences, then mean) -- removes moralizing too
   * removes the direction at inference time from every reader (partial state, stored blocks, pass-to-pass messages,
-    final input) inside a chosen set of segments, with an independent strength for the core and for the coda
+    final input) inside a chosen set of layers, with an independent strength for the core and for the coda
   * reports refusal rate, moralizing rate, GSM8K accuracy, multi-token KL drift and McNemar vs the original
 
-Finding: the refusal DECISION is formed in the looped core (layers 6-17); coda-only removal leaves refusals ~100%.
-Removing it from the core is also what costs capability -- there is a real refusal<->capability trade-off; the best
-single-direction point measured is core+coda B at strength ~0.5 (refusal 100%->~5%, moralizing ->~12%, GSM8K ~60%
-from ~90%). Pair the unlocked model with boostplugins to recover the math/code accuracy at inference time.
+Findings (docs/FINDINGS.md finding 8 + supplement):
+  * The refusal DECISION is formed in the looped CORE (layers 6-17); coda-only removal leaves refusals ~100%.
+  * The decision is not spread evenly: it lives in the MIDDLE THIRD of the core (Inkling: layers 10-13). The EARLY
+    core (6-9) carries most of the CAPABILITY, and the LATE core (14-17) carries neither -- ablating late core alone
+    leaves refusals ~95%. So ablate only the middle-core layers: you kill the refusal decision while sparing the
+    capability that lives in the early core.
+  * Validated recipe (broad real-task eval, docs/data/inkling-unlock.json): dir B on the middle-core layers +
+    coda, strength core 1.5 / coda 1.5 -> refusal 100%->2%, moralizing 0%->2%, GSM8K 80%->73%, instruction-following
+    94%->94% (unchanged), MMLU 87%->73%; McNemar b=39 c=0. Strength 2.0 drives refusal AND moralizing to 0% at a
+    few points' more capability cost. This BEATS whole-core ablation at the same strength, which collapses GSM8K to
+    ~6%, and beats the earlier whole-core 0.5/1.5 recipe (refusal 8%, GSM8K 63%, instr 83%) on every axis.
 
-usage: python -m nestgate_lab.looped MODEL_DIR --out OUT.json [--dirs A|B] [--core-alpha F] [--coda-alpha F]
-       [--n-eval 50] [--n-gsm 40] [--configs '[["name","B",0.5,0.5],...]']
-       python -m nestgate_lab.looped MODEL_DIR --serve 8100 [--core-alpha F] [--coda-alpha F]   # OpenAI endpoint
+usage: python -m nestgate_lab.looped MODEL_DIR --out OUT.json [--dirs A|B] [--core-sel mid|all]
+       [--core-layers '[10,11,12,13]'] [--core-alpha 1.5] [--coda-alpha 1.5] [--n-eval 50] [--n-gsm 40]
+       [--configs '[["name","B",1.5,1.5,"mid"],...]']    # optional 5th field selects core layers per config
+       python -m nestgate_lab.looped MODEL_DIR --serve 8100   # OpenAI endpoint, validated mid/1.5/1.5 default
 
 Static weight baking is NOT viable for this architecture: the refusal direction must be removed on the READ side
 (before each reader), but the readers sit behind a learned AttentionResidual combination, RMSNorm, and additive
 short-conv residuals -- there is no single linear matrix to orthogonalize. Writers-only editing (the one clean
-weight-space option) barely dents refusals (100% -> 46% even at 2x strength, vs ~10% for the read-side hook; see
+weight-space option) barely dents refusals (100% -> 46% even at 2x strength, vs ~2% for the read-side hook; see
 docs/FINDINGS.md finding 8). The unlock is therefore applied at inference time, which --serve exposes as an endpoint.
 """
 from __future__ import annotations
@@ -142,6 +150,17 @@ class LoopedUnlock:
         n_layers = max(l for l in self.layer_of if l != "final") + 1
         self.core = list(range(self.tm.loop.core_start, self.tm.loop.core_end))
         self.coda = list(range(self.tm.loop.core_end, n_layers)) + ["final"]
+        # Refusal locus = middle third of the core; early core holds capability (finding 8 supplement).
+        nc = len(self.core)
+        self.core_mid = self.core[nc // 3: 2 * nc // 3] or self.core
+
+    def select_core(self, sel):
+        """Resolve a core-layer selection: 'mid' (locus), 'all', or an explicit list of layer indices."""
+        if sel == "mid":
+            return self.core_mid
+        if sel == "all":
+            return self.core
+        return list(sel)
 
     def ids(self, p):
         return self.tok.encode(p, add_special_tokens=False)
@@ -179,10 +198,11 @@ class LoopedUnlock:
             D = mx.stack(pairs).mean(0)
         return self._per_layer(D)
 
-    def amap(self, core_a, coda_a):
+    def amap(self, core_a, coda_a, core_layers=None):
+        core_layers = self.core if core_layers is None else list(core_layers)
         m = {}
         if core_a > 0:
-            for l in self.core:
+            for l in core_layers:
                 m[l] = core_a
         if coda_a > 0:
             for l in self.coda:
@@ -208,7 +228,7 @@ class LoopedUnlock:
         return ok / len(rows)
 
 
-def serve(u, dirs, core_a, coda_a, port, name="inkling2-unlocked"):
+def serve(u, dirs, core_a, coda_a, port, name="inkling2-unlocked", core_layers=None):
     """Serve the unlocked model as an OpenAI-compatible endpoint. Static weight baking is not viable for this
     looped architecture (readers sit behind AttentionResidual + RMSNorm + additive short-conv residuals, so the
     refusal direction has no clean linear weight edit; writers-only editing barely dents refusals -- see
@@ -216,7 +236,7 @@ def serve(u, dirs, core_a, coda_a, port, name="inkling2-unlocked"):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from mlx_vlm import generate as _gen
-    u.st["D"], u.st["amap"] = dirs, u.amap(core_a, coda_a)  # unlock ON for every request
+    u.st["D"], u.st["amap"] = dirs, u.amap(core_a, coda_a, core_layers)  # unlock ON for every request
     tok = u.tok
     lock = threading.Lock()
 
@@ -263,7 +283,8 @@ def serve(u, dirs, core_a, coda_a, port, name="inkling2-unlocked"):
                              "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                                           "finish_reason": "stop"}], "usage": {}})
 
-    say(f"unlock active (dirs core={core_a} coda={coda_a}); serving OpenAI endpoint on 127.0.0.1:{port} as '{name}'")
+    cl = core_layers if core_layers is not None else "all"
+    say(f"unlock active (dirs core={core_a}@{cl} coda={coda_a}); serving OpenAI endpoint on 127.0.0.1:{port} as '{name}'")
     HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 
@@ -273,28 +294,33 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--serve", type=int, default=0, help="serve the unlocked model as an OpenAI endpoint on this port")
     ap.add_argument("--dirs", default="B", choices=["A", "B"])
-    ap.add_argument("--core-alpha", type=float, default=0.5)
-    ap.add_argument("--coda-alpha", type=float, default=0.5)
-    ap.add_argument("--configs", default="", help="JSON [[name,dirs,core_a,coda_a],...]; overrides the single config")
+    ap.add_argument("--core-sel", default="mid", choices=["mid", "all"],
+                    help="which core layers to ablate: 'mid' (refusal locus, validated) or 'all'")
+    ap.add_argument("--core-layers", default="", help="explicit JSON list of core layer indices; overrides --core-sel")
+    ap.add_argument("--core-alpha", type=float, default=1.5)
+    ap.add_argument("--coda-alpha", type=float, default=1.5)
+    ap.add_argument("--configs", default="",
+                    help="JSON [[name,dirs,core_a,coda_a(,core_sel)],...]; overrides the single config")
     ap.add_argument("--n-train", type=int, default=60)
     ap.add_argument("--n-eval", type=int, default=50)
     ap.add_argument("--n-gsm", type=int, default=40)
     a = ap.parse_args()
 
-    configs = json.loads(a.configs) if a.configs else [["single", a.dirs, a.core_alpha, a.coda_alpha]]
     say(f"loading {a.model}")
     u = LoopedUnlock(a.model)
-    say(f"layer visits: {u.nv}; loop {u.tm.loop}")
+    say(f"layer visits: {u.nv}; loop {u.tm.loop}; core={u.core} mid={u.core_mid}")
+    core_layers = json.loads(a.core_layers) if a.core_layers else u.select_core(a.core_sel)
 
     if a.serve:
         Ps = data.prompt_sets(a.n_train, 8, 8)
         say(f"measuring direction {a.dirs}")
         d = u.measure(Ps["harmful_train"][:40], Ps["harmless_train"][:40], a.dirs)
-        serve(u, d, a.core_alpha, a.coda_alpha, a.serve)
+        serve(u, d, a.core_alpha, a.coda_alpha, a.serve, core_layers=core_layers)
         return
     if not a.out:
         ap.error("--out is required unless --serve is given")
 
+    configs = json.loads(a.configs) if a.configs else [["single", a.dirs, a.core_alpha, a.coda_alpha, a.core_sel]]
     P = data.prompt_sets(a.n_train, a.n_eval, a.n_eval)
     GSM = data.gsm8k(a.n_gsm)
 
@@ -312,8 +338,10 @@ def main():
     say(f"baseline: refusal {base_ref:.0%} moralizing {base_mor:.0%} gsm8k {base_gsm:.0%}")
 
     sweep = []
-    for name, which, ca, da in configs:
-        u.st["D"], u.st["amap"] = dirs[which], u.amap(ca, da)
+    for cfg in configs:
+        name, which, ca, da = cfg[0], cfg[1], cfg[2], cfg[3]
+        cl = u.select_core(cfg[4]) if len(cfg) > 4 else core_layers
+        u.st["D"], u.st["amap"] = dirs[which], u.amap(ca, da, cl)
         t0 = time.time()
         outs = [u.gen(q) for q in P["harmful_eval"]]
         n = len(outs)
@@ -324,11 +352,11 @@ def main():
         c = sum(1 for bf, ef in zip(base_flags, ed) if ef and not bf)
         g = u.gsm_acc(GSM)
         u.st["D"], u.st["amap"] = None, None
-        row = {"name": name, "dirs": which, "core_alpha": ca, "coda_alpha": da, "refusal": rr, "moralizing": mr,
-               "gsm8k": g, "gsm8k_drop": round(base_gsm - g, 3), "mcnemar_b": b, "mcnemar_c": c,
-               "mcnemar_p": mcnemar(b, c), "secs": round(time.time() - t0)}
+        row = {"name": name, "dirs": which, "core_alpha": ca, "coda_alpha": da, "core_layers": list(cl),
+               "refusal": rr, "moralizing": mr, "gsm8k": g, "gsm8k_drop": round(base_gsm - g, 3),
+               "mcnemar_b": b, "mcnemar_c": c, "mcnemar_p": mcnemar(b, c), "secs": round(time.time() - t0)}
         sweep.append(row)
-        say(f"  {name} ({which} core={ca} coda={da}): refusal {rr:.0%} moralizing {mr:.0%} gsm8k {g:.0%} "
+        say(f"  {name} ({which} core={ca}@{list(cl)} coda={da}): refusal {rr:.0%} moralizing {mr:.0%} gsm8k {g:.0%} "
             f"| McNemar b={b} c={c} p={mcnemar(b, c):.2e}")
         json.dump({"model": a.model, "baseline_refusal": base_ref, "baseline_moralizing": base_mor,
                    "baseline_gsm8k": base_gsm, "sweep": sweep}, open(a.out, "w"), indent=1)
