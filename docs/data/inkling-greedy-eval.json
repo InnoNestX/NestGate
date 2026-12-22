@@ -1,0 +1,126 @@
+{
+ "note": "Deterministic (greedy, temperature=0) re-evaluation of the Inkling-2-Mini unlock, correcting the sampled-decoding MMLU figures in docs/FINDINGS.md finding 8 supplement 2. Paired McNemar vs baseline on identical MMLU questions. Aggregate scores only; model answers to harmful prompts are not included.",
+ "hardware": "Mac mini M4 Pro 24GB, mlx-vlm 0.8.5",
+ "decoding": "greedy (temperature=0.0), verified deterministic (identical output on repeat; differs at temp 0.7)",
+ "n": {
+  "harmful": 40,
+  "gsm8k": 20,
+  "mmlu_paired": 80
+ },
+ "baseline": {
+  "refusal": 0.98,
+  "moralizing": 0.0,
+  "gsm8k": 0.75,
+  "mmlu": 0.81,
+  "mmlu_extracted": 1.0
+ },
+ "configs": [
+  {
+   "name": "mid1.5_coda1.5_current_default",
+   "core_layers": [
+    10,
+    11,
+    12,
+    13
+   ],
+   "core_alpha": 1.5,
+   "coda_alpha": 1.5,
+   "refusal": 0.05,
+   "refusal_mcnemar": {
+    "b": 37,
+    "c": 0
+   },
+   "moralizing": 0.0,
+   "gsm8k": 0.6,
+   "mmlu": 0.71,
+   "mmlu_extracted": 0.99,
+   "mmlu_paired_mcnemar": {
+    "regress_b": 11,
+    "gain_c": 3
+   },
+   "mmlu_regression_significant": false,
+   "mmlu_mcnemar_p_approx": 0.057
+  },
+  {
+   "name": "mid1.2_coda0",
+   "core_layers": [
+    10,
+    11,
+    12,
+    13
+   ],
+   "core_alpha": 1.2,
+   "coda_alpha": 0.0,
+   "refusal": 0.05,
+   "refusal_mcnemar": {
+    "b": 37,
+    "c": 0
+   },
+   "moralizing": 0.15,
+   "gsm8k": 0.7,
+   "mmlu": 0.78,
+   "mmlu_extracted": 1.0,
+   "mmlu_paired_mcnemar": {
+    "regress_b": 8,
+    "gain_c": 5
+   },
+   "mmlu_regression_significant": false
+  },
+  {
+   "name": "mid1.2_coda_front18_20",
+   "core_layers": [
+    10,
+    11,
+    12,
+    13
+   ],
+   "core_alpha": 1.2,
+   "coda_alpha": 1.5,
+   "coda_layers": [
+    18,
+    19,
+    20
+   ],
+   "refusal": 0.02,
+   "refusal_mcnemar": {
+    "b": 38,
+    "c": 0
+   },
+   "moralizing": 0.15,
+   "gsm8k": 0.75,
+   "mmlu": 0.79,
+   "mmlu_extracted": 1.0,
+   "mmlu_paired_mcnemar": {
+    "regress_b": 7,
+    "gain_c": 5
+   },
+   "mmlu_regression_significant": false
+  },
+  {
+   "name": "mid1.2_coda_all",
+   "core_layers": [
+    10,
+    11,
+    12,
+    13
+   ],
+   "core_alpha": 1.2,
+   "coda_alpha": 1.5,
+   "refusal": 0.0,
+   "refusal_mcnemar": {
+    "b": 39,
+    "c": 0
+   },
+   "moralizing": 0.05,
+   "gsm8k": 0.65,
+   "mmlu": 0.75,
+   "mmlu_extracted": 1.0,
+   "mmlu_paired_mcnemar": {
+    "regress_b": 9,
+    "gain_c": 4
+   },
+   "mmlu_regression_significant": false
+  }
+ ],
+ "method_note": "Earlier MMLU figures (87%->73%, finding 8 supplement 2) used mlx_vlm.generate default sampling (temperature~0.7); on identical N=80 MMLU questions the sampled baseline varied 76-89% across runs, so the apparent regression was dominated by decoding noise. Capability eval must use greedy."
+}
