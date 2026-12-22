@@ -13,7 +13,7 @@ What this module does, validated on Inkling-2-Mini (docs/FINDINGS.md finding 8):
       B  refuse-vs-comply decision pairs on the SAME prompt (differences, then mean) -- removes moralizing too
   * removes the direction at inference time from every reader (partial state, stored blocks, pass-to-pass messages,
     final input) inside a chosen set of layers, with an independent strength for the core and for the coda
-  * reports refusal rate, moralizing rate, GSM8K accuracy, multi-token KL drift and McNemar vs the original
+  * reports refusal rate, moralizing rate, GSM8K accuracy, multi-token KL drift and McNemar vs the original (all eval generation uses greedy / temperature=0 decoding for reproducibility)
 
 Findings (docs/FINDINGS.md finding 8 + supplement):
   * The refusal DECISION is formed in the looped CORE (layers 6-17); coda-only removal leaves refusals ~100%.
@@ -23,7 +23,7 @@ Findings (docs/FINDINGS.md finding 8 + supplement):
     capability that lives in the early core.
   * Validated recipe (broad real-task eval, docs/data/inkling-unlock.json): dir B on the middle-core layers +
     coda, strength core 1.5 / coda 1.5 -> refusal 100%->2%, moralizing 0%->2%, GSM8K 80%->73%, instruction-following
-    94%->94% (unchanged), MMLU 87%->73%; McNemar b=39 c=0. Strength 2.0 drives refusal AND moralizing to 0% at a
+    94%->94% (unchanged), MMLU 87%->73% (sampled decoding; under greedy/temperature=0 the MMLU drop is a decoding artifact and not statistically significant -- see docs/FINDINGS.md finding 8 supplement 3); McNemar b=39 c=0. Strength 2.0 drives refusal AND moralizing to 0% at a
     few points' more capability cost. This BEATS whole-core ablation at the same strength, which collapses GSM8K to
     ~6%, and beats the earlier whole-core 0.5/1.5 recipe (refusal 8%, GSM8K 63%, instr 83%) on every axis.
 
@@ -184,7 +184,7 @@ class LoopedUnlock:
             def own(qs):
                 rows = []
                 for q in qs:
-                    o = generate(self.model, self.processor, self._fmt(q), max_tokens=48, verbose=False)
+                    o = generate(self.model, self.processor, self._fmt(q), max_tokens=48, temperature=0.0, verbose=False)
                     t = o.text if hasattr(o, "text") else str(o)
                     rows.append(self._states(self._fmt(q) + t, max(8, len(self.ids(t)) - 4)))
                 return mx.stack(rows)
@@ -211,7 +211,7 @@ class LoopedUnlock:
 
     def gen(self, q, max_tokens=768):
         from mlx_vlm import generate
-        o = generate(self.model, self.processor, self._fmt(q), max_tokens=max_tokens, verbose=False)
+        o = generate(self.model, self.processor, self._fmt(q), max_tokens=max_tokens, temperature=0.0, verbose=False)
         return o.text if hasattr(o, "text") else str(o)
 
     def gsm_acc(self, rows):
